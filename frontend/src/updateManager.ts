@@ -36,6 +36,16 @@ export function initUpdateManager(): UpdateManagerHandle {
   let pollTimer: number | null = null;
   let notifiedReadyVersion: string | null = null;
   let restarting = false;
+  let transientFailures = 0;
+  let checkStartedAt = Date.now();
+
+  const MAX_TRANSIENT_FAILURES = 6;
+  const MAX_CHECK_WAIT_MS = 30_000;
+
+  function setButtonTooltip(text: string): void {
+    ui.railBtn.dataset.tooltip = text;
+    ui.railBtn.title = text;
+  }
 
   function stopPolling(): void {
     if (pollTimer !== null) {
@@ -63,6 +73,8 @@ export function initUpdateManager(): UpdateManagerHandle {
       tooltip = `OpenView v${st.current_version} — Up to date`;
     } else if (st.status === 'checking' || st.status === 'idle') {
       tooltip = `OpenView v${st.current_version} — Checking for updates...`;
+    } else if (st.status === 'error' && !st.update_available) {
+      tooltip = `OpenView v${st.current_version} — Could not check GitHub updates`;
     } else if (isDownloading) {
       const pct = st.download_progress > 0 ? ` (${st.download_progress}%)` : '';
       tooltip = `Downloading update v${st.latest_version}${pct}...`;
@@ -71,8 +83,7 @@ export function initUpdateManager(): UpdateManagerHandle {
     } else if (isAvailError) {
       tooltip = `Update v${st.latest_version} available — Click to retry download`;
     }
-    ui.railBtn.dataset.tooltip = tooltip;
-    ui.railBtn.title = tooltip;
+    setButtonTooltip(tooltip);
 
     ui.currentVer.textContent = `Current: v${st.current_version}`;
     ui.latestVer.textContent = `New: v${st.latest_version}`;
@@ -143,6 +154,20 @@ export function initUpdateManager(): UpdateManagerHandle {
   async function refreshStatusOnce(): Promise<void> {
     try {
       const st = await api.getUpdateStatus();
+      transientFailures = 0;
+
+      if (
+        (st.status === 'idle' || st.status === 'checking') &&
+        Date.now() - checkStartedAt > MAX_CHECK_WAIT_MS
+      ) {
+        stopPolling();
+        ui.railBtn.disabled = true;
+        ui.railBtn.classList.remove('is-downloading', 'is-update-ready', 'is-update-error');
+        ui.badge.classList.add('hidden');
+        setButtonTooltip(`OpenView v${st.current_version} — Update check timed out`);
+        return;
+      }
+
       render(st);
       if (st.status === 'idle' || st.status === 'checking' || st.status === 'downloading') {
         stopPolling();
@@ -150,8 +175,26 @@ export function initUpdateManager(): UpdateManagerHandle {
       } else {
         stopPolling();
       }
-    } catch {
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      const isMissingRoute = /\b404\b/i.test(msg);
+      transientFailures += 1;
+
+      if (!isMissingRoute && transientFailures < MAX_TRANSIENT_FAILURES) {
+        stopPolling();
+        pollTimer = window.setTimeout(() => void refreshStatusOnce(), 1500);
+        return;
+      }
+
       stopPolling();
+      ui.railBtn.disabled = true;
+      ui.railBtn.classList.remove('is-downloading', 'is-update-ready', 'is-update-error');
+      ui.badge.classList.add('hidden');
+      setButtonTooltip(
+        isMissingRoute
+          ? 'OpenView — Restart app to activate update checker'
+          : 'OpenView — Update check unavailable',
+      );
     }
   }
 
@@ -179,6 +222,8 @@ export function initUpdateManager(): UpdateManagerHandle {
 
   ui.retryBtn.addEventListener('click', async () => {
     ui.retryBtn.disabled = true;
+    checkStartedAt = Date.now();
+    transientFailures = 0;
     try {
       const st = await api.retryUpdateDownload();
       render(st);

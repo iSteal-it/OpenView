@@ -1,6 +1,7 @@
 import { clockCorrection, type OHLCV, type Vela } from '@luxalgo/vela';
 import { api, type WatchlistTick } from './api';
 import { showAppToast } from './buttonFeedback';
+import { attachDraggablePanel, type DraggablePanelHandle } from './draggablePanel';
 import {
   clearBrokerSymbolSpecs,
   formatPrice,
@@ -47,6 +48,8 @@ export interface ReplayTradingDeps {
   getLiveTick?: (symbol: string) => { bid: number; ask: number; time: number } | null;
   lookupWatchlistRate: (cleanPair: string) => number | null;
   formatTime: (ms: number) => string;
+  getMinLeft?: () => number;
+  onQuickTradeLayoutChange?: () => void;
   onAccountChange?: (snap: ReplayAccountSnapshot) => void;
 }
 
@@ -339,13 +342,128 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
     },
   });
 
-  function positionPopoversAboveBar() {
-    const barHeight = dom.barEl.offsetHeight;
-    if (barHeight > 0) {
-      const bottomPx = 72 + barHeight + 10;
-      for (const p of [dom.accountPopover, dom.sltpPopover, dom.tradesPopover]) {
-        p.style.bottom = `${bottomPx}px`;
+  const getBarBounds = () =>
+    (dom.barEl.offsetParent as HTMLElement | null) ?? dom.barEl.parentElement;
+
+  const barDrag: DraggablePanelHandle = attachDraggablePanel({
+    element: dom.barEl,
+    handle: dom.barEl.querySelector<HTMLElement>('.rp-drag-handle'),
+    allowSurfaceDrag: true,
+    storageKey:
+      mode === 'live'
+        ? 'openview.panelPos.liveDemoBar.v1'
+        : 'openview.panelPos.replayBar.v1',
+    edgePadding: 8,
+    getMinLeft: deps.getMinLeft,
+    onMove: () => {
+      if (openPopover !== null) {
+        positionPopoversAboveBar();
       }
+    },
+    onMoveEnd: (moved) => {
+      if (!moved) {
+        showAppToast('Panel position reset', 'neutral', 1200);
+      }
+      if (openPopover !== null) {
+        positionPopoversAboveBar();
+      }
+    },
+  });
+
+  const quickTradeDrag: DraggablePanelHandle | null = dom.quickTradeEl
+    ? attachDraggablePanel({
+        element: dom.quickTradeEl,
+        handle: dom.quickTradeEl.querySelector<HTMLElement>('.rp-drag-handle'),
+        allowSurfaceDrag: true,
+        storageKey: 'openview.panelPos.liveQuickTrade.v1',
+        edgePadding: 8,
+        getMinLeft: deps.getMinLeft,
+        onMove: () => deps.onQuickTradeLayoutChange?.(),
+        onMoveEnd: (moved) => {
+          deps.onQuickTradeLayoutChange?.();
+          if (!moved) {
+            showAppToast('Quick Order position reset', 'neutral', 1200);
+          }
+        },
+      })
+    : null;
+
+  const popoverDrags: Record<Exclude<PopoverKind, null>, DraggablePanelHandle> = {
+    account: attachDraggablePanel({
+      element: dom.accountPopover,
+      handle: dom.accountPopover.querySelector<HTMLElement>('.rp-pop-hdr'),
+      allowSurfaceDrag: false,
+      getBounds: getBarBounds,
+      edgePadding: 10,
+      getMinLeft: deps.getMinLeft,
+    }),
+    sltp: attachDraggablePanel({
+      element: dom.sltpPopover,
+      handle: dom.sltpPopover.querySelector<HTMLElement>('.rp-pop-hdr'),
+      allowSurfaceDrag: false,
+      getBounds: getBarBounds,
+      edgePadding: 10,
+      getMinLeft: deps.getMinLeft,
+    }),
+    trades: attachDraggablePanel({
+      element: dom.tradesPopover,
+      handle: dom.tradesPopover.querySelector<HTMLElement>('.rp-pop-hdr'),
+      allowSurfaceDrag: false,
+      getBounds: getBarBounds,
+      edgePadding: 10,
+      getMinLeft: deps.getMinLeft,
+    }),
+  };
+
+  function positionPopoversAboveBar() {
+    const container = getBarBounds();
+    if (!container || dom.barEl.classList.contains('hidden')) return;
+
+    const cRect = container.getBoundingClientRect();
+    const bRect = dom.barEl.getBoundingClientRect();
+    if (cRect.width <= 0 || cRect.height <= 0 || bRect.width <= 0 || bRect.height <= 0) return;
+
+    const barLeft = bRect.left - cRect.left;
+    const barTop = bRect.top - cRect.top;
+    const barBottom = barTop + bRect.height;
+    const pad = 10;
+    const minLeft = Math.max(pad, deps.getMinLeft?.() ?? pad);
+
+    const entries: Array<[Exclude<PopoverKind, null>, HTMLDivElement]> = [
+      ['account', dom.accountPopover],
+      ['sltp', dom.sltpPopover],
+      ['trades', dom.tradesPopover],
+    ];
+
+    for (const [kind, pop] of entries) {
+      if (pop.classList.contains('hidden')) continue;
+      if (popoverDrags[kind].isMoved()) {
+        popoverDrags[kind].syncPosition();
+        continue;
+      }
+
+      const pw = pop.offsetWidth;
+      const ph = pop.offsetHeight;
+      if (pw <= 0 || ph <= 0) continue;
+
+      const maxLeft = Math.max(minLeft, cRect.width - pw - pad);
+      const desiredLeft = barLeft + (bRect.width - pw) / 2;
+      const left = Math.max(minLeft, Math.min(maxLeft, desiredLeft));
+
+      const spaceAbove = barTop - pad;
+      const spaceBelow = cRect.height - barBottom - pad;
+      let desiredTop = barTop - ph - 10;
+      if (spaceAbove < ph + 10 && spaceBelow > spaceAbove) {
+        desiredTop = barBottom + 10;
+      }
+      const maxTop = Math.max(pad, cRect.height - ph - pad);
+      const top = Math.max(pad, Math.min(maxTop, desiredTop));
+
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+      pop.style.bottom = 'auto';
+      pop.style.right = 'auto';
+      pop.style.transform = 'none';
     }
   }
 
@@ -358,6 +476,15 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
     dom.sltpBtn.classList.toggle('active', openPopover === 'sltp');
     dom.tradesBtn.classList.toggle('active', openPopover === 'trades');
 
+    if (openPopover === null) {
+      popoverDrags.account.reset({ silent: true });
+      popoverDrags.sltp.reset({ silent: true });
+      popoverDrags.trades.reset({ silent: true });
+      return;
+    }
+
+    popoverDrags[openPopover].reset({ silent: true });
+
     if (openPopover === 'account') {
       syncAccountFormFromSimulator();
     } else if (openPopover === 'sltp') {
@@ -366,9 +493,8 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
       syncLedgerUI();
     }
 
-    if (openPopover !== null) {
-      requestAnimationFrame(positionPopoversAboveBar);
-    }
+    positionPopoversAboveBar();
+    requestAnimationFrame(positionPopoversAboveBar);
   }
 
   function closePopovers() {
@@ -743,6 +869,11 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
       dom.quickTradeEl?.classList.toggle('hidden', !visible);
     }
 
+    if (visible) {
+      barDrag.syncPosition();
+      quickTradeDrag?.syncPosition();
+    }
+
     dom.balText.textContent = formatUsd(snap.balance);
     dom.eqText.textContent = formatUsd(snap.equity);
     dom.pnlPill.textContent = formatUsdSigned(snap.floatingNetUsd);
@@ -1015,10 +1146,12 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
   dom.tabOpen.addEventListener('click', () => {
     activeLedgerTab = 'open';
     syncLedgerUI();
+    requestAnimationFrame(positionPopoversAboveBar);
   });
   dom.tabHistory.addEventListener('click', () => {
     activeLedgerTab = 'history';
     syncLedgerUI();
+    requestAnimationFrame(positionPopoversAboveBar);
   });
   dom.closeAllBtn.addEventListener('click', () => {
     simulator.closeAllPositions(lookupRate);
@@ -1224,6 +1357,11 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
     destroy: () => {
       unsubSim();
       document.removeEventListener('pointerdown', onWindowPointerDown);
+      barDrag.destroy();
+      quickTradeDrag?.destroy();
+      popoverDrags.account.destroy();
+      popoverDrags.sltp.destroy();
+      popoverDrags.trades.destroy();
       overlay.destroy();
     },
   };

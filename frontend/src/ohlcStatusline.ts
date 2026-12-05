@@ -309,10 +309,13 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
     if (h > 0) {
       container.style.setProperty('--ohlc-statusline-height', `${h}px`);
       const extraEl = deps.extraShiftEl;
-      const extraH =
-        extraEl && !extraEl.classList.contains('hidden') && extraEl.offsetHeight > 0
-          ? extraEl.offsetHeight + 6
-          : 0;
+      const extraVisible =
+        Boolean(extraEl) && !extraEl!.classList.contains('hidden') && extraEl!.offsetHeight > 0;
+      const nearTopLeftDock =
+        extraVisible &&
+        (extraEl!.dataset.moved !== 'true' ||
+          (extraEl!.offsetTop < h + 84 && extraEl!.offsetLeft < 340));
+      const extraH = nearTopLeftDock ? extraEl!.offsetHeight + 6 : 0;
       container.style.setProperty('--ohlc-legend-shift', `${h + 4 + extraH}px`);
     }
   }

@@ -2403,6 +2403,12 @@ async function bootstrap() {
     return null;
   };
 
+  const getViewportMinLeft = () => {
+    const raw = getComputedStyle(el.chartContainer).getPropertyValue('--vela-toolbar-gutter');
+    const gutter = parseFloat(raw);
+    return Number.isFinite(gutter) && gutter > 0 ? gutter + 8 : 8;
+  };
+
   replayTrading = createReplayTradingController({
     mode: 'replay',
     idPrefix: 'rp',
@@ -2422,6 +2428,7 @@ async function bootstrap() {
     lookupWatchlistRate,
     formatTime: (ms: number) =>
       formatTimestampInZone(ms, resolveDisplayTimezone(activeTimezoneChoice)),
+    getMinLeft: getViewportMinLeft,
   });
 
   liveTrading = createReplayTradingController({
@@ -2444,6 +2451,10 @@ async function bootstrap() {
     lookupWatchlistRate,
     formatTime: (ms: number) =>
       formatTimestampInZone(ms, resolveDisplayTimezone(activeTimezoneChoice)),
+    getMinLeft: getViewportMinLeft,
+    onQuickTradeLayoutChange: () => {
+      ohlcStatusline?.refreshLayout();
+    },
     onAccountChange: () => {
       syncLiveDemoToggleUI();
       ohlcStatusline?.refreshLayout();

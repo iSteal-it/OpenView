@@ -13,7 +13,7 @@ OpenView is a local Windows charting, replay simulator, market news, and Gemini 
 - *(Only needed if cloning source code instead of downloading a Release ZIP)* **Node.js LTS** ([nodejs.org](https://nodejs.org/))
 
 ### Setup & Launch
-1. Download the latest `OpenView-v*-win64.zip` from **GitHub Releases** and extract it (or clone this repo).
+1. Download the latest `OpenView-v*-win64.zip` from [GitHub Releases](https://github.com/iSteal-it/OpenView/releases/latest) and extract it (or clone this repo).
 2. Double-click **`setup.bat`** once.
    - If you downloaded a Release ZIP (which already includes the built `frontend/dist/`), **Node.js is not needed**.
 3. Open **MetaTrader 5** and log into your trading account as usual.

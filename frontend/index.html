@@ -145,6 +145,16 @@
 
             <!-- Top-Left TradingView-style Live Demo Quick Order (hidden unless Live Demo Trading is enabled) -->
             <div id="live-quick-trade" class="live-quick-trade hidden" role="group" aria-label="Live Demo Quick Order">
+              <div class="rp-drag-handle lq-drag-handle" title="Drag to move · Double-click to reset position" aria-label="Drag to move quick order panel">
+                <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true">
+                  <circle cx="2.5" cy="2.5" r="1.2"></circle>
+                  <circle cx="7.5" cy="2.5" r="1.2"></circle>
+                  <circle cx="2.5" cy="7" r="1.2"></circle>
+                  <circle cx="7.5" cy="7" r="1.2"></circle>
+                  <circle cx="2.5" cy="11.5" r="1.2"></circle>
+                  <circle cx="7.5" cy="11.5" r="1.2"></circle>
+                </svg>
+              </div>
               <button id="ld-sell-btn" class="lq-order-btn lq-sell-btn" type="button" title="Place Market Sell at Bid" disabled>
                 <span id="ld-bid-price" class="lq-price">--</span>
                 <span class="lq-side">SELL</span>
@@ -175,6 +185,16 @@
             <!-- Replay Bar & Integrated Live Trading Simulator (hidden unless Replay mode is active) -->
             <div id="replay-bar" class="replay-bar hidden" role="toolbar" aria-label="Candle Replay and Trading Simulator">
               <div class="rp-row rp-row-playback">
+                <div class="rp-drag-handle" title="Drag to move · Double-click to reset position" aria-label="Drag to move replay bar">
+                  <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true">
+                    <circle cx="2.5" cy="2.5" r="1.2"></circle>
+                    <circle cx="7.5" cy="2.5" r="1.2"></circle>
+                    <circle cx="2.5" cy="7" r="1.2"></circle>
+                    <circle cx="7.5" cy="7" r="1.2"></circle>
+                    <circle cx="2.5" cy="11.5" r="1.2"></circle>
+                    <circle cx="7.5" cy="11.5" r="1.2"></circle>
+                  </svg>
+                </div>
                 <div class="rp-jump-group">
                   <button id="replay-rewind-btn" class="rp-btn rp-btn-rewind" title="Rewind: Pick an earlier candle without revealing future candles">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -429,6 +449,16 @@
             <!-- Live Market Demo Trading Bar (hidden unless enabled via bottom bar) -->
             <div id="live-demo-bar" class="replay-bar live-demo-bar hidden" role="toolbar" aria-label="Live Market Demo Trading Simulator">
               <div class="rp-row">
+                <div class="rp-drag-handle" title="Drag to move · Double-click to reset position" aria-label="Drag to move live demo bar">
+                  <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true">
+                    <circle cx="2.5" cy="2.5" r="1.2"></circle>
+                    <circle cx="7.5" cy="2.5" r="1.2"></circle>
+                    <circle cx="2.5" cy="7" r="1.2"></circle>
+                    <circle cx="7.5" cy="7" r="1.2"></circle>
+                    <circle cx="2.5" cy="11.5" r="1.2"></circle>
+                    <circle cx="7.5" cy="11.5" r="1.2"></circle>
+                  </svg>
+                </div>
                 <span class="live-demo-badge" title="Simulated Live Market Demo Account">LIVE DEMO</span>
 
                 <button id="ld-account-btn" class="rp-account-chip" type="button" title="Edit Balance, Commission, Leverage &amp; Swap Settings">

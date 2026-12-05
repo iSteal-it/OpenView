@@ -121,6 +121,12 @@ html.dark .rp-chart-pill {
   color: #e6ebf5;
 }
 
+html.dark .replay-bar.is-dragging,
+html.dark .rp-popover.is-dragging {
+  border-color: rgba(96, 165, 250, 0.55);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.62);
+}
+
 html.dark .rp-account-chip:hover {
   background: rgba(39, 44, 56, 0.96);
 }
@@ -889,9 +895,72 @@ html.dark .ohlc-market-badge.replay .ohlc-market-dot {
   z-index: 13;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   pointer-events: auto;
   user-select: none;
+  cursor: grab;
+  border-radius: 8px;
+}
+
+.live-quick-trade.is-dragging {
+  cursor: grabbing;
+  filter: drop-shadow(0 10px 22px rgba(15, 23, 42, 0.24));
+}
+
+.lq-spread {
+  min-width: 22px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ohlc-muted, var(--text-secondary));
+  background: var(--ohlc-surface, rgba(255, 255, 255, 0.72));
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: grab;
+}
+
+body.ov-dragging-panel,
+body.ov-dragging-panel * {
+  user-select: none !important;
+  cursor: grabbing !important;
+}
+
+.rp-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  opacity: 0.68;
+  cursor: grab;
+  flex-shrink: 0;
+  touch-action: none;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.rp-drag-handle:hover {
+  opacity: 1;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rp-drag-handle.lq-drag-handle {
+  width: 16px;
+  height: 30px;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid var(--border);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(8px);
+}
+
+html.dark .rp-drag-handle.lq-drag-handle {
+  background: rgba(24, 27, 34, 0.9);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
 }
 
 .lq-order-btn {
@@ -947,19 +1016,6 @@ html.dark .ohlc-market-badge.replay .ohlc-market-dot {
   font-weight: 700;
   letter-spacing: 0.05em;
   opacity: 0.92;
-}
-
-.lq-spread {
-  min-width: 22px;
-  text-align: center;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ohlc-muted, var(--text-secondary));
-  background: var(--ohlc-surface, rgba(255, 255, 255, 0.72));
-  padding: 2px 5px;
-  border-radius: 4px;
 }
 
 html.dark .lq-order-btn {
@@ -1102,6 +1158,24 @@ html.dark .live-demo-badge {
   border-radius: 11px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.15);
   backdrop-filter: blur(12px);
+  cursor: grab;
+  touch-action: none;
+}
+
+.replay-bar.is-dragging,
+.rp-popover.is-dragging {
+  cursor: grabbing;
+  border-color: rgba(41, 98, 255, 0.45);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.28);
+}
+
+.replay-bar input[type='number'],
+.replay-bar input[type='text'] {
+  cursor: text;
+}
+
+.replay-bar .rp-slider {
+  cursor: pointer;
 }
 
 .rp-row {
@@ -1549,6 +1623,8 @@ html.dark .live-demo-badge {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+  cursor: grab;
+  touch-action: none;
 }
 
 .rp-pop-hdr-right {

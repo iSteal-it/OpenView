@@ -115,7 +115,7 @@ def _safe_github_get(
     url: str,
     *,
     headers: dict[str, str],
-    timeout: float = 12.0,
+    timeout: float | tuple[float, float] = (5.0, 10.0),
     stream: bool = False,
     max_redirects: int = 5,
 ) -> requests.Response:
@@ -410,6 +410,13 @@ class UpdateManager:
             self._launch_started = True
         cfg = load_config()
         if cfg.get("check_updates_on_launch", True) is False:
+            self._update_state(
+                checked=True,
+                status="up_to_date",
+                update_available=False,
+                clickable=False,
+                error=None,
+            )
             return
         self._task = asyncio.create_task(self.check_and_download_once())
 
@@ -443,11 +450,31 @@ class UpdateManager:
             status="checking",
             error=None,
         )
-        await asyncio.to_thread(self._check_and_download_sync, repo, current_ver)
+        try:
+            await asyncio.to_thread(self._check_and_download_sync, repo, current_ver)
+        except Exception as exc:
+            logger.warning("GitHub update task failed: %s", exc)
+            self._update_state(
+                checked=True,
+                status="error",
+                update_available=False,
+                clickable=False,
+                error=str(exc),
+            )
+        finally:
+            with self._lock:
+                if self._state.get("status") in {"idle", "checking"}:
+                    self._state.update({
+                        "checked": True,
+                        "status": "error",
+                        "update_available": False,
+                        "clickable": False,
+                        "error": self._state.get("error") or "Update check did not complete.",
+                    })
 
     def _fetch_latest_github_info_sync(self, repo: str) -> dict[str, Any] | None:
         rel_url = f"https://api.github.com/repos/{repo}/releases/latest"
-        resp = _safe_github_get(rel_url, headers=GITHUB_API_HEADERS, timeout=10.0)
+        resp = _safe_github_get(rel_url, headers=GITHUB_API_HEADERS, timeout=(5.0, 10.0))
         if resp.status_code == 200:
             data = resp.json()
             tag = str(data.get("tag_name") or "").strip()
@@ -465,7 +492,7 @@ class UpdateManager:
 
         # Fallback: check repository tags if no formal GitHub Release has been published yet.
         tags_url = f"https://api.github.com/repos/{repo}/tags?per_page=5"
-        t_resp = _safe_github_get(tags_url, headers=GITHUB_API_HEADERS, timeout=10.0)
+        t_resp = _safe_github_get(tags_url, headers=GITHUB_API_HEADERS, timeout=(5.0, 10.0))
         if t_resp.status_code == 200:
             tags = t_resp.json() or []
             best: dict[str, Any] | None = None
@@ -544,7 +571,7 @@ class UpdateManager:
             resp = _safe_github_get(
                 download_url,
                 headers={"User-Agent": GITHUB_API_HEADERS["User-Agent"]},
-                timeout=30.0,
+                timeout=(8.0, 30.0),
                 stream=True,
             )
             resp.raise_for_status()
