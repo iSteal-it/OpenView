@@ -7,15 +7,14 @@ OpenView is a local Windows charting, replay simulator, market news, and Gemini 
 ## Quick Install (For End Users)
 
 ### Requirements
-- **Windows 10 / 11 (64-bit)**
+- **Windows 10 / 11 (64-bit)** with internet access during first-time setup
 - **MetaTrader 5** (any broker — Pepperstone, IC Markets, FTMO, XM, MetaQuotes Demo, etc.)
-- **64-bit Python 3.10+** ([python.org](https://www.python.org/downloads/) — check *"Add Python to PATH"* during installation)
-- *(Only needed if cloning source code instead of downloading a Release ZIP)* **Node.js LTS** ([nodejs.org](https://nodejs.org/))
+- *(Automatic)* `setup.bat` detects 64-bit Python 3.10+ or automatically downloads & installs official Python 3.13.3 + all dependencies cleanly.
+- *(Only needed if cloning raw source code instead of downloading a Release ZIP)* **Node.js LTS** ([nodejs.org](https://nodejs.org/))
 
-### Setup & Launch
-1. Download the latest `OpenView-v*-win64.zip` from [GitHub Releases](https://github.com/iSteal-it/OpenView/releases/latest) and extract it (or clone this repo).
-2. Double-click **`setup.bat`** once.
-   - If you downloaded a Release ZIP (which already includes the built `frontend/dist/`), **Node.js is not needed**.
+### Setup & Launch (Zero Manual Prerequisites)
+1. Download the latest `OpenView-v*-win64.zip` from [GitHub Releases](https://github.com/iSteal-it/OpenView/releases/latest) and extract it.
+2. Double-click **`setup.bat`** once — if 64-bit Python isn't installed yet, it automatically downloads & installs it along with all required Python packages (Node.js is not needed for Release ZIPs).
 3. Open **MetaTrader 5** and log into your trading account as usual.
 4. Double-click **`Launch_Chart.bat`** to start OpenView in your browser.
 5. Double-click **`stopchart.bat`** (or press `ENTER` in the launcher window) to stop OpenView cleanly.
