@@ -1,0 +1,839 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+import news_service
+import storage
+from ai_agent import AVAILABLE_MODELS, THINKING_LEVELS, GeminiChartAgent
+from config import ROOT_DIR, ensure_data_dirs, load_config
+from mt5_bridge import OpenViewMT5Bridge, OpenViewMT5Error
+from updater import RESTART_FLAG_FILE, UpdateManager
+
+cfg = load_config()
+_terminal_path_cfg = str(cfg.get("mt5_terminal_path") or "").strip() or None
+bridge = OpenViewMT5Bridge(terminal_path=_terminal_path_cfg)
+ai_agent = GeminiChartAgent(bridge)
+updater = UpdateManager()
+
+
+@dataclass
+class ClientSubscription:
+    websocket: WebSocket
+    symbol: str
+    tf: str
+    replay_active: bool = False
+
+
+class LiveHub:
+    """Manages WebSocket clients and runs a strict 1 Hz polling loop ONLY while clients are connected."""
+
+    def __init__(self) -> None:
+        self._clients: dict[int, ClientSubscription] = {}
+        self._task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+
+    async def register(self, ws: WebSocket, symbol: str, tf: str) -> int:
+        await ws.accept()
+        async with self._lock:
+            cid = id(ws)
+            self._clients[cid] = ClientSubscription(websocket=ws, symbol=symbol, tf=tf)
+            if self._task is None or self._task.done():
+                self._task = asyncio.create_task(self._poll_loop())
+            return cid
+
+    async def unregister(self, cid: int) -> None:
+        async with self._lock:
+            self._clients.pop(cid, None)
+            if not self._clients and self._task is not None:
+                self._task.cancel()
+                self._task = None
+
+    async def update_client(
+        self,
+        cid: int,
+        symbol: str | None = None,
+        tf: str | None = None,
+        replay_active: bool | None = None,
+    ) -> None:
+        async with self._lock:
+            sub = self._clients.get(cid)
+            if sub is None:
+                return
+            if symbol is not None and symbol.strip():
+                sub.symbol = symbol.strip()
+            if tf is not None and tf.strip():
+                sub.tf = tf.strip()
+            if replay_active is not None:
+                sub.replay_active = bool(replay_active)
+
+    async def stop_all(self) -> None:
+        async with self._lock:
+            if self._task is not None:
+                self._task.cancel()
+                self._task = None
+            self._clients.clear()
+
+    async def _poll_loop(self) -> None:
+        try:
+            while True:
+                async with self._lock:
+                    clients_snapshot = list(self._clients.items())
+
+                if not clients_snapshot:
+                    return
+
+                # Yield the single MT5 thread while active chart bar/symbol requests are running.
+                if bridge.has_pending_chart_requests():
+                    await asyncio.sleep(0.2)
+                    continue
+
+                # Active-symbols-only rule: only non-replay open chart(s) + saved watchlist.
+                chart_targets: set[tuple[str, str]] = {
+                    (sub.symbol, sub.tf)
+                    for _, sub in clients_snapshot
+                    if not sub.replay_active and sub.symbol and sub.tf
+                }
+                watchlist_symbols = storage.get_watchlist()
+
+                try:
+                    snapshot = await bridge.run(
+                        bridge.poll_active_snapshot_sync,
+                        chart_targets,
+                        watchlist_symbols,
+                    )
+                    status_payload = snapshot["status"]
+                    chart_updates = snapshot["chart_updates"]
+                    watchlist_items = snapshot["watchlist_items"]
+                except OpenViewMT5Error as exc:
+                    status_payload = {
+                        "connected": False,
+                        "status": exc.code.lower(),
+                        "message": exc.message,
+                        "broker_name": None,
+                        "server": None,
+                        "company": None,
+                        "account_mode": None,
+                        "account_login": None,
+                        "account_currency": None,
+                        "terminal_name": None,
+                        "active_terminal_path": bridge.terminal_path,
+                    }
+                    chart_updates = {}
+                    watchlist_items = []
+                except Exception as exc:
+                    status_payload = {
+                        "connected": False,
+                        "status": "error",
+                        "message": str(exc),
+                        "broker_name": None,
+                        "server": None,
+                        "company": None,
+                        "account_mode": None,
+                        "account_login": None,
+                        "account_currency": None,
+                        "terminal_name": None,
+                        "active_terminal_path": bridge.terminal_path,
+                    }
+                    chart_updates = {}
+                    watchlist_items = []
+
+                dead_ids: list[int] = []
+                for cid, sub in clients_snapshot:
+                    try:
+                        await sub.websocket.send_json({
+                            "type": "status",
+                            "data": status_payload,
+                        })
+                        if not sub.replay_active:
+                            chart_msg = chart_updates.get((sub.symbol, sub.tf))
+                            if chart_msg is not None:
+                                await sub.websocket.send_json({
+                                    "type": "bar_update",
+                                    **chart_msg,
+                                })
+                        await sub.websocket.send_json({
+                            "type": "watchlist_update",
+                            "items": watchlist_items,
+                        })
+                    except Exception:
+                        dead_ids.append(cid)
+
+                for cid in dead_ids:
+                    await self.unregister(cid)
+
+                # Strict 1-second (1000ms) cadence.
+                await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            return
+
+
+hub = LiveHub()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_data_dirs()
+    await updater.start_launch_check()
+    yield
+    await hub.stop_all()
+    await bridge.run(bridge.shutdown_sync)
+
+
+app = FastAPI(title="OpenView Local Bridge", lifespan=lifespan)
+
+_backend_port = int(cfg.get("backend_port") or 8765)
+_frontend_port = int(cfg.get("frontend_port") or 5173)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        f"http://127.0.0.1:{_frontend_port}",
+        f"http://localhost:{_frontend_port}",
+        f"http://127.0.0.1:{_backend_port}",
+        f"http://localhost:{_backend_port}",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class SymbolSelectRequest(BaseModel):
+    symbol: str
+
+
+class PreferencesRequest(BaseModel):
+    symbol: str
+    timeframe: str
+    watchlist_open: bool | None = None
+    volume_visible: bool | None = None
+    theme: str | None = None
+    timezone: str | None = None
+    custom_timezones: list[str] | None = None
+    chart_config: dict[str, Any] | None = None
+    native_indicators: list[dict[str, Any]] | None = None
+
+
+class WatchlistRequest(BaseModel):
+    symbols: list[str] = Field(default_factory=list)
+
+
+class DrawingsRequest(BaseModel):
+    drawings: list[dict[str, Any]] = Field(default_factory=list)
+    groups: list[dict[str, Any]] | None = None
+
+
+class IndicatorSaveRequest(BaseModel):
+    id: str | None = None
+    name: str
+    code: str
+    active: bool | None = None
+    visible: bool = True
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    props: dict[str, Any] = Field(default_factory=dict)
+
+
+class AISettingsRequest(BaseModel):
+    api_key: str | None = None
+    clear_api_key: bool = False
+    model: str | None = None
+    thinking_level: str | None = None
+    active_skill_ids: list[str] | None = None
+    panel_open: bool | None = None
+
+
+class SkillSaveRequest(BaseModel):
+    id: str | None = None
+    name: str
+    description: str = ""
+    instructions: str
+    enabled: bool | None = None
+
+
+class AIChatRequest(BaseModel):
+    session_id: str | None = None
+    message: str
+    model: str | None = None
+    thinking_level: str | None = None
+    active_skill_ids: list[str] | None = None
+    chart_context: dict[str, Any] = Field(default_factory=dict)
+    snapshot_base64: str | None = None
+
+
+class AIToolResultItem(BaseModel):
+    id: str | None = None
+    name: str
+    response: dict[str, Any] = Field(default_factory=dict)
+    image_base64: str | None = None
+
+
+class AIToolResultsRequest(BaseModel):
+    session_id: str
+    results: list[AIToolResultItem] = Field(default_factory=list)
+    model: str | None = None
+    thinking_level: str | None = None
+    active_skill_ids: list[str] | None = None
+    chart_context: dict[str, Any] = Field(default_factory=dict)
+
+
+class AIResetRequest(BaseModel):
+    session_id: str | None = None
+
+
+class TerminalSelectRequest(BaseModel):
+    path: str
+    make_default: bool = False
+
+
+class TerminalDefaultRequest(BaseModel):
+    path: str
+
+
+class NewsSettingsRequest(BaseModel):
+    builtin_enabled: dict[str, bool] | None = None
+    panel_open: bool | None = None
+    default_hours: int | None = None
+    pair_only: bool | None = None
+    category: str | None = None
+
+
+class CustomNewsSourceRequest(BaseModel):
+    name: str = ""
+    url: str
+    category: str = "all"
+    enabled: bool = True
+
+
+class ToggleNewsSourceRequest(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/status")
+async def get_status(reset: bool = Query(default=False)):
+    return await bridge.run(bridge.get_status_sync, reset_if_missing=reset)
+
+
+@app.get("/api/terminals")
+async def get_terminals():
+    return await bridge.run(bridge.list_terminals_sync)
+
+
+@app.post("/api/terminals/select")
+async def select_terminal(req: TerminalSelectRequest):
+    bridge.begin_chart_request()
+    try:
+        return await bridge.run(bridge.switch_terminal_sync, req.path, make_default=req.make_default)
+    except OpenViewMT5Error as exc:
+        code = 400 if exc.code == "INVALID_TERMINAL" else 503
+        raise HTTPException(status_code=code, detail={"code": exc.code, "message": exc.message})
+    finally:
+        bridge.end_chart_request()
+
+
+@app.post("/api/terminals/default")
+async def set_default_terminal(req: TerminalDefaultRequest):
+    try:
+        return await bridge.run(bridge.set_default_terminal_sync, req.path)
+    except OpenViewMT5Error as exc:
+        raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message})
+
+
+@app.get("/api/server-time")
+async def get_server_time():
+    try:
+        return await bridge.run(bridge.get_server_time_sync)
+    except OpenViewMT5Error as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code, "message": exc.message})
+
+
+@app.get("/api/symbols")
+async def get_symbols(q: str = Query(default="")):
+    try:
+        return await bridge.run(bridge.get_symbols_sync, q)
+    except OpenViewMT5Error as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code, "message": exc.message})
+
+
+@app.post("/api/symbols/select")
+async def select_symbol(req: SymbolSelectRequest):
+    bridge.begin_chart_request()
+    try:
+        return await bridge.run(bridge.select_symbol_sync, req.symbol)
+    except OpenViewMT5Error as exc:
+        status = 404 if exc.code == "SYMBOL_NOT_FOUND" else 503
+        raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+    finally:
+        bridge.end_chart_request()
+
+
+@app.get("/api/symbol-spec")
+async def get_symbol_spec(symbol: str = Query(...)):
+    try:
+        return await bridge.run(bridge.get_symbol_spec_sync, symbol)
+    except OpenViewMT5Error as exc:
+        status = 404 if exc.code == "SYMBOL_NOT_FOUND" else 503
+        raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+
+
+@app.get("/api/symbol-specs")
+async def get_symbol_specs(symbols: str = Query(default="")):
+    req_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols.strip() else None
+    try:
+        return await bridge.run(bridge.get_all_symbol_specs_sync, req_list)
+    except OpenViewMT5Error as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code, "message": exc.message})
+
+
+@app.get("/api/bars")
+async def get_bars(
+    request: Request,
+    symbol: str = Query(...),
+    tf: str = Query(default="1h"),
+    count: int = Query(default=5000, ge=1, le=50000),
+    to_ms: int | None = Query(default=None),
+):
+    if await request.is_disconnected():
+        raise HTTPException(status_code=499, detail={"code": "CANCELLED", "message": "Client disconnected"})
+    primary_seq = bridge.next_primary_bars_seq() if to_ms is None else None
+    bridge.begin_chart_request()
+    try:
+        return await bridge.run(bridge.get_bars_sync, symbol, tf, count, to_ms, primary_seq)
+    except OpenViewMT5Error as exc:
+        if exc.code == "SUPERSEDED":
+            raise HTTPException(status_code=499, detail={"code": exc.code, "message": exc.message})
+        status = 400 if exc.code == "INVALID_TIMEFRAME" else (404 if exc.code == "SYMBOL_NOT_FOUND" else 503)
+        raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+    finally:
+        bridge.end_chart_request()
+
+
+@app.get("/api/storage/preferences")
+async def get_preferences():
+    return storage.get_preferences()
+
+
+@app.post("/api/storage/preferences")
+async def save_preferences(req: PreferencesRequest):
+    return storage.save_preferences(
+        req.symbol,
+        req.timeframe,
+        watchlist_open=req.watchlist_open,
+        volume_visible=req.volume_visible,
+        theme=req.theme,
+        timezone=req.timezone,
+        custom_timezones=req.custom_timezones,
+        chart_config=req.chart_config,
+        native_indicators=req.native_indicators,
+    )
+
+
+@app.get("/api/storage/watchlist")
+async def get_watchlist():
+    return {"symbols": storage.get_watchlist()}
+
+
+@app.post("/api/storage/watchlist")
+async def save_watchlist(req: WatchlistRequest):
+    return {"symbols": storage.save_watchlist(req.symbols)}
+
+
+@app.get("/api/storage/drawings/{symbol:path}")
+async def get_drawings(symbol: str):
+    return storage.get_drawings(symbol)
+
+
+@app.post("/api/storage/drawings/{symbol:path}")
+async def save_drawings(symbol: str, req: DrawingsRequest):
+    return storage.save_drawings(symbol, req.drawings, groups=req.groups)
+
+
+@app.get("/api/storage/indicators")
+async def get_indicators():
+    return {"indicators": storage.list_indicators()}
+
+
+@app.post("/api/storage/indicators")
+async def save_indicator(req: IndicatorSaveRequest):
+    return storage.save_indicator(
+        name=req.name,
+        code=req.code,
+        indicator_id=req.id,
+        active=req.active,
+        visible=req.visible,
+        inputs=req.inputs,
+        props=req.props,
+    )
+
+
+@app.delete("/api/storage/indicators/{indicator_id}")
+async def delete_indicator(indicator_id: str):
+    deleted = storage.delete_indicator(indicator_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Indicator not found")
+    return {"deleted": True, "id": indicator_id}
+
+
+# ---------------- Gemini AI Assistant Endpoints ----------------
+
+
+@app.get("/api/ai/settings")
+async def get_ai_settings():
+    return {
+        **storage.get_ai_settings(include_secret=False),
+        "available_models": AVAILABLE_MODELS,
+        "thinking_levels": THINKING_LEVELS,
+    }
+
+
+@app.post("/api/ai/settings")
+async def save_ai_settings(req: AISettingsRequest):
+    saved = storage.save_ai_settings(
+        api_key=req.api_key,
+        clear_api_key=req.clear_api_key,
+        model=req.model,
+        thinking_level=req.thinking_level,
+        active_skill_ids=req.active_skill_ids,
+        panel_open=req.panel_open,
+    )
+    return {
+        **saved,
+        "available_models": AVAILABLE_MODELS,
+        "thinking_levels": THINKING_LEVELS,
+    }
+
+
+@app.get("/api/ai/skills")
+async def get_ai_skills():
+    return {"skills": storage.list_skills()}
+
+
+@app.post("/api/ai/skills")
+async def save_ai_skill(req: SkillSaveRequest):
+    return storage.save_skill(
+        name=req.name,
+        description=req.description,
+        instructions=req.instructions,
+        skill_id=req.id,
+        enabled=req.enabled,
+    )
+
+
+@app.delete("/api/ai/skills/{skill_id}")
+async def delete_ai_skill(skill_id: str):
+    deleted = storage.delete_skill(skill_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Skill not found")
+    return {"deleted": True, "id": skill_id}
+
+
+def _wants_ndjson(request: Request) -> bool:
+    return "application/x-ndjson" in request.headers.get("accept", "").lower()
+
+
+def _stream_ai_turn(coro_factory, error_prefix: str) -> StreamingResponse:
+    async def event_stream():
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        async def on_status(msg: str) -> None:
+            await queue.put({"type": "status", "message": msg})
+
+        async def runner() -> None:
+            try:
+                result = await coro_factory(on_status)
+                await queue.put({"type": "result", "data": result})
+            except KeyError as exc:
+                await queue.put({"type": "error", "status": 404, "detail": str(exc)})
+            except ValueError as exc:
+                await queue.put({"type": "error", "status": 400, "detail": str(exc)})
+            except Exception as exc:
+                await queue.put({"type": "error", "status": 502, "detail": f"{error_prefix}: {exc}"})
+
+        task = asyncio.create_task(runner())
+        try:
+            while True:
+                item = await queue.get()
+                yield (json.dumps(item) + "\n").encode("utf-8")
+                if item["type"] in ("result", "error"):
+                    break
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/ai/chat")
+async def ai_chat(req: AIChatRequest, request: Request):
+    if _wants_ndjson(request):
+        return _stream_ai_turn(
+            lambda on_status: ai_agent.start_chat(
+                session_id=req.session_id,
+                message=req.message,
+                model=req.model,
+                thinking_level=req.thinking_level,
+                active_skill_ids=req.active_skill_ids,
+                chart_context=req.chart_context,
+                snapshot_base64=req.snapshot_base64,
+                on_status=on_status,
+            ),
+            "Gemini request failed",
+        )
+    try:
+        return await ai_agent.start_chat(
+            session_id=req.session_id,
+            message=req.message,
+            model=req.model,
+            thinking_level=req.thinking_level,
+            active_skill_ids=req.active_skill_ids,
+            chart_context=req.chart_context,
+            snapshot_base64=req.snapshot_base64,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini request failed: {exc}")
+
+
+@app.post("/api/ai/tool-results")
+async def ai_tool_results(req: AIToolResultsRequest, request: Request):
+    results_payload = [item.model_dump() for item in req.results]
+    if _wants_ndjson(request):
+        return _stream_ai_turn(
+            lambda on_status: ai_agent.submit_tool_results(
+                session_id=req.session_id,
+                results=results_payload,
+                model=req.model,
+                thinking_level=req.thinking_level,
+                active_skill_ids=req.active_skill_ids,
+                chart_context=req.chart_context,
+                on_status=on_status,
+            ),
+            "Gemini tool turn failed",
+        )
+    try:
+        return await ai_agent.submit_tool_results(
+            session_id=req.session_id,
+            results=results_payload,
+            model=req.model,
+            thinking_level=req.thinking_level,
+            active_skill_ids=req.active_skill_ids,
+            chart_context=req.chart_context,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini tool turn failed: {exc}")
+
+
+@app.post("/api/ai/reset")
+async def ai_reset(req: AIResetRequest):
+    ai_agent.reset_session(req.session_id)
+    return {"reset": True}
+
+
+# ---------------- Market News & Analysis Endpoints ----------------
+
+
+@app.get("/api/news")
+async def get_news(
+    symbol: str = Query(default="EURUSD"),
+    hours: int = Query(default=24, ge=1, le=720),
+    category: str = Query(default="all"),
+    pair_only: bool = Query(default=True),
+    q: str = Query(default=""),
+    limit: int = Query(default=40, ge=1, le=80),
+    refresh: bool = Query(default=False),
+):
+    try:
+        return await news_service.get_news_feed(
+            symbol=symbol,
+            hours=hours,
+            category=category,
+            pair_only=pair_only,
+            query=q,
+            limit=limit,
+            force_refresh=refresh,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch news: {exc}")
+
+
+@app.get("/api/news/article")
+async def get_news_article(
+    url: str = Query(default=""),
+    id: str = Query(default=""),
+):
+    try:
+        return await news_service.get_article_detail(url=url, article_id=id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load article: {exc}")
+
+
+@app.get("/api/news/image")
+async def get_news_image(
+    url: str = Query(...),
+    fallback_url: str = Query(default=""),
+):
+    try:
+        data, content_type = await news_service.fetch_news_image(url, fallback_url)
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={"Cache-Control": "public, max-age=900"},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load chart image: {exc}")
+
+
+@app.get("/api/news/sources")
+async def get_news_sources():
+    return storage.get_news_settings()
+
+
+@app.post("/api/news/sources")
+async def save_news_sources(req: NewsSettingsRequest):
+    return storage.save_news_settings(
+        builtin_enabled=req.builtin_enabled,
+        panel_open=req.panel_open,
+        default_hours=req.default_hours,
+        pair_only=req.pair_only,
+        category=req.category,
+    )
+
+
+@app.post("/api/news/sources/custom")
+async def add_custom_news_source(req: CustomNewsSourceRequest):
+    try:
+        probe = await news_service.test_custom_source(req.url, name=req.name, category=req.category)
+        saved = storage.add_custom_news_source(
+            name=req.name,
+            url=req.url,
+            category=req.category,
+            enabled=req.enabled,
+        )
+        return {**saved, "probe": probe}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to validate news source: {exc}")
+
+
+@app.patch("/api/news/sources/custom/{source_id}")
+async def toggle_custom_news_source(source_id: str, req: ToggleNewsSourceRequest):
+    updated = storage.toggle_custom_news_source(source_id, req.enabled)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Custom news source not found")
+    return updated
+
+
+@app.delete("/api/news/sources/custom/{source_id}")
+async def delete_custom_news_source(source_id: str):
+    updated = storage.delete_custom_news_source(source_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Custom news source not found")
+    return updated
+
+
+@app.websocket("/ws/live")
+async def ws_live(
+    websocket: WebSocket,
+    symbol: str = Query(default="EURUSD"),
+    tf: str = Query(default="1h"),
+):
+    cid = await hub.register(websocket, symbol, tf)
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            msg_type = msg.get("type")
+            if msg_type == "subscribe":
+                await hub.update_client(
+                    cid,
+                    symbol=msg.get("symbol"),
+                    tf=msg.get("tf"),
+                )
+            elif msg_type == "replay":
+                await hub.update_client(
+                    cid,
+                    replay_active=bool(msg.get("active", False)),
+                )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await hub.unregister(cid)
+
+
+# ---------------- App Auto-Update Endpoints ----------------
+
+
+@app.get("/api/update/status")
+async def get_update_status():
+    return updater.get_status()
+
+
+@app.post("/api/update/retry")
+async def retry_update_download():
+    return await updater.retry_download()
+
+
+@app.post("/api/update/apply")
+async def apply_update_and_restart():
+    status = updater.get_status()
+    if not status.get("restart_required"):
+        raise HTTPException(status_code=400, detail="No staged update is ready to apply.")
+    ensure_data_dirs()
+    RESTART_FLAG_FILE.write_text(str(status.get("latest_version") or "update"), encoding="utf-8")
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.25, lambda: os.kill(os.getpid(), signal.SIGTERM))
+    return {"ok": True, "restarting": True, "version": status.get("latest_version")}
+
+
+# ---------------- Production Static Frontend (when frontend/dist exists) ----------------
+
+DIST_DIR = ROOT_DIR / "frontend" / "dist"
+DIST_ASSETS_DIR = DIST_DIR / "assets"
+if DIST_ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(DIST_ASSETS_DIR)), name="frontend-assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_frontend_spa(full_path: str):
+    if full_path == "api" or full_path.startswith("api/") or full_path == "ws" or full_path.startswith("ws/"):
+        raise HTTPException(status_code=404, detail="Not found")
+    index_file = DIST_DIR / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Frontend build not found. Run setup.bat or npm run build.",
+        )
+    clean_rel = full_path.lstrip("/")
+    if clean_rel:
+        candidate = (DIST_DIR / clean_rel).resolve()
+        dist_root = DIST_DIR.resolve()
+        if dist_root in candidate.parents and candidate.is_file():
+            return FileResponse(str(candidate))
+    return FileResponse(str(index_file))

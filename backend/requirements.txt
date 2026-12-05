@@ -1,0 +1,7 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+MetaTrader5>=5.0.45
+psutil>=6.0.0
+numpy>=2.0.0
+google-genai>=1.0.0
+requests>=2.31.0

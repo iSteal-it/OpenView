@@ -1,0 +1,1139 @@
+<!doctype html>
+<html lang="en" class="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenView</title>
+  </head>
+  <body>
+    <div id="app">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="symbol-picker-btn" class="tb-btn symbol-btn" title="Select MT5 Symbol">
+            <span id="active-symbol-label" class="symbol-name">EURUSD</span>
+            <span class="chevron">▾</span>
+          </button>
+
+          <div class="divider"></div>
+
+          <div id="timeframe-group" class="tf-group" role="group" aria-label="Timeframe">
+            <button class="tf-btn" data-tf="1m">1m</button>
+            <button class="tf-btn" data-tf="5m">5m</button>
+            <button class="tf-btn" data-tf="15m">15m</button>
+            <button class="tf-btn" data-tf="30m">30m</button>
+            <button class="tf-btn" data-tf="1h">1h</button>
+            <button class="tf-btn" data-tf="4h">4h</button>
+            <button class="tf-btn" data-tf="1D">1D</button>
+            <button class="tf-btn" data-tf="1W">1W</button>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="chart-style-wrap">
+            <button
+              id="chart-style-btn"
+              class="tb-btn"
+              title="Chart Style (Candles, Hollow Candles, Bars, Line, Area, Heikin Ashi...)"
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M7 4v4m0 8v4M5 8h4v8H5zM17 3v3m0 10v5M15 6h4v10h-4z"></path>
+              </svg>
+              <span id="chart-style-label">Candles</span>
+              <span class="caret">▾</span>
+            </button>
+          </div>
+
+          <button id="indicators-btn" class="tb-btn" title="Indicators (Built-in &amp; Pine Script)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+            </svg>
+            <span>Indicators</span>
+            <span id="indicators-count" class="badge hidden">0</span>
+          </button>
+
+          <button id="replay-toggle-btn" class="tb-btn" title="Candle Replay">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="11 19 2 12 11 5 11 19"></polygon>
+              <polygon points="22 19 13 12 22 5 22 19"></polygon>
+            </svg>
+            <span>Replay</span>
+          </button>
+
+          <div class="divider"></div>
+
+          <button id="undo-drawing-btn" class="tb-btn icon-only" title="Undo Drawing (Ctrl+Z)" aria-label="Undo Drawing" disabled>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6.2 9.5 2.7 6l3.5-3.5"></path>
+              <path d="M2.7 6h6.8a3.65 3.65 0 0 1 0 7.3H7.5"></path>
+            </svg>
+          </button>
+
+          <button id="redo-drawing-btn" class="tb-btn icon-only" title="Redo Drawing (Ctrl+Y)" aria-label="Redo Drawing" disabled>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9.8 9.5 13.3 6 9.8 2.5"></path>
+              <path d="M13.3 6H6.5a3.65 3.65 0 0 0 0 7.3h2"></path>
+            </svg>
+          </button>
+
+          <div class="divider"></div>
+
+          <button id="toggle-drawings-btn" class="tb-btn icon-only" title="Hide / Show All Drawings">
+            <svg id="drawings-eye-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+          </button>
+
+          <button id="clear-drawings-btn" class="tb-btn icon-only" title="Delete All Drawings for Current Symbol">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+            </svg>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <button
+            id="status-pill"
+            type="button"
+            class="status-pill disconnected"
+            title="Select or switch MT5 terminal"
+            aria-haspopup="menu"
+            aria-expanded="false"
+          >
+            <span class="status-dot"></span>
+            <span id="status-text">Connecting...</span>
+            <span class="status-caret">▾</span>
+          </button>
+
+          <button id="theme-toggle-btn" class="tb-btn icon-only" title="Toggle Dark / Light Theme">
+            <svg id="theme-icon-sun" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="5"></circle>
+              <line x1="12" y1="1" x2="12" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="23"></line>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+              <line x1="1" y1="12" x2="3" y2="12"></line>
+              <line x1="21" y1="12" x2="23" y2="12"></line>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+            </svg>
+            <svg id="theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+
+          <button id="chart-settings-btn" class="tb-btn icon-only" title="Chart Settings (Background, Candles, Grid, Scales)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Workspace -->
+      <main class="workspace">
+        <div class="chart-stage">
+          <div class="chart-viewport">
+            <div id="chart-container"></div>
+
+            <!-- Top-Left TradingView-style Live Demo Quick Order (hidden unless Live Demo Trading is enabled) -->
+            <div id="live-quick-trade" class="live-quick-trade hidden" role="group" aria-label="Live Demo Quick Order">
+              <button id="ld-sell-btn" class="lq-order-btn lq-sell-btn" type="button" title="Place Market Sell at Bid" disabled>
+                <span id="ld-bid-price" class="lq-price">--</span>
+                <span class="lq-side">SELL</span>
+              </button>
+              <span id="ld-spread-text" class="lq-spread" title="Current Spread (points)">--</span>
+              <button id="ld-buy-btn" class="lq-order-btn lq-buy-btn" type="button" title="Place Market Buy at Ask" disabled>
+                <span id="ld-ask-price" class="lq-price">--</span>
+                <span class="lq-side">BUY</span>
+              </button>
+            </div>
+
+            <!-- TradingView-style Bottom-Center Chart Nav & Reset View Bar -->
+            <div id="chart-nav-bar" class="chart-nav-bar" role="toolbar" aria-label="Chart navigation">
+              <button id="nav-zoom-out-btn" class="nav-btn" title="Zoom Out (-)">−</button>
+              <button id="nav-zoom-in-btn" class="nav-btn" title="Zoom In (+)">+</button>
+              <span class="nav-sep"></span>
+              <button id="nav-pan-left-btn" class="nav-btn" title="Scroll Left">&lsaquo;</button>
+              <button id="nav-pan-right-btn" class="nav-btn" title="Scroll Right">&rsaquo;</button>
+              <span class="nav-sep"></span>
+              <button id="nav-reset-view-btn" class="nav-btn" title="Reset chart view (Alt+R)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+                  <polyline points="3 3 3 8 8 8"></polyline>
+                </svg>
+              </button>
+            </div>
+
+            <!-- Replay Bar & Integrated Live Trading Simulator (hidden unless Replay mode is active) -->
+            <div id="replay-bar" class="replay-bar hidden" role="toolbar" aria-label="Candle Replay and Trading Simulator">
+              <div class="rp-row rp-row-playback">
+                <div class="rp-jump-group">
+                  <button id="replay-rewind-btn" class="rp-btn rp-btn-rewind" title="Rewind: Pick an earlier candle without revealing future candles">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="11 19 2 12 11 5 11 19"></polyline>
+                      <polyline points="22 19 13 12 22 5 22 19"></polyline>
+                    </svg>
+                    <span>Rewind</span>
+                  </button>
+                  <button id="replay-forward-btn" class="rp-btn rp-btn-forward" title="Forward: Reveal future candles towards present to jump ahead" disabled>
+                    <span>Forward</span>
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="13 19 22 12 13 5 13 19"></polyline>
+                      <polyline points="2 19 11 12 2 5 2 19"></polyline>
+                    </svg>
+                  </button>
+                </div>
+
+                <span class="rp-sep" aria-hidden="true"></span>
+
+                <div class="rp-speed-control" title="Replay Speed (1x = 1 update/sec)">
+                  <span class="rp-speed-caption">Speed</span>
+                  <input
+                    id="replay-speed-slider"
+                    class="rp-slider"
+                    type="range"
+                    min="0"
+                    max="8"
+                    step="1"
+                    value="1"
+                    aria-label="Replay Speed"
+                  />
+                  <span id="replay-speed-value" class="rp-speed-badge">1x</span>
+                </div>
+
+                <button id="replay-play-btn" class="rp-btn rp-btn-play" title="Play / Pause" disabled>
+                  <svg id="replay-icon-play" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                  </svg>
+                  <svg id="replay-icon-pause" class="hidden" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                    <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+                  </svg>
+                  <span id="replay-play-label">Play</span>
+                </button>
+
+                <span class="rp-sep" aria-hidden="true"></span>
+
+                <span id="replay-hint" class="replay-hint hidden">
+                  <span class="rp-arm-dot" aria-hidden="true"></span>
+                  <span id="replay-hint-text">Select starting candle</span>
+                </span>
+                <span id="replay-cursor-info" class="replay-info">--</span>
+
+                <button id="replay-exit-btn" class="rp-btn rp-exit" title="Exit Replay to Live Data" aria-label="Exit Replay">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                  </svg>
+                  <span>Exit</span>
+                </button>
+              </div>
+
+              <div class="rp-row rp-row-trading">
+                <button id="rp-account-btn" class="rp-account-chip" type="button" title="Edit Balance, Commission, Leverage &amp; Swap Settings">
+                  <span class="rp-acc-kv"><span>Bal</span><strong id="rp-bal-text">$1,000.00</strong></span>
+                  <span class="rp-acc-kv"><span>Eq</span><strong id="rp-eq-text">$1,000.00</strong></span>
+                  <span id="rp-pnl-pill" class="rp-pnl-pill">$0.00</span>
+                  <span id="rp-comm-tag" class="rp-comm-tag">$8/lot</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3"></circle>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                  </svg>
+                </button>
+
+                <span class="rp-sep" aria-hidden="true"></span>
+
+                <div class="rp-order-cluster">
+                  <button id="rp-sell-btn" class="rp-trade-btn rp-sell-btn" type="button" title="Place Market Sell at Bid" disabled>
+                    <span class="rp-trade-side">SELL</span>
+                    <span id="rp-bid-price" class="rp-trade-price">--</span>
+                  </button>
+
+                  <div class="rp-lot-box" title="Order Volume (Lots)">
+                    <button id="rp-lot-dec-btn" class="rp-lot-step" type="button" aria-label="Decrease lot size">−</button>
+                    <input
+                      id="rp-lots-input"
+                      class="rp-lots-input"
+                      type="number"
+                      min="0.01"
+                      max="100"
+                      step="0.01"
+                      value="0.10"
+                      aria-label="Order Lot Size"
+                    />
+                    <button id="rp-lot-inc-btn" class="rp-lot-step" type="button" aria-label="Increase lot size">+</button>
+                  </div>
+
+                  <button id="rp-buy-btn" class="rp-trade-btn rp-buy-btn" type="button" title="Place Market Buy at Ask" disabled>
+                    <span class="rp-trade-side">BUY</span>
+                    <span id="rp-ask-price" class="rp-trade-price">--</span>
+                  </button>
+                </div>
+
+                <span class="rp-sep" aria-hidden="true"></span>
+
+                <button id="rp-sltp-btn" class="rp-btn rp-sltp-btn" type="button" title="Set Manual Stop Loss &amp; Take Profit">
+                  <span>SL / TP</span>
+                  <span id="rp-sltp-dot" class="rp-preset-dot hidden" aria-hidden="true"></span>
+                </button>
+
+                <button id="rp-trades-btn" class="rp-btn rp-trades-btn" type="button" title="Open Positions, Trade History &amp; Account Statement">
+                  <span>Trades</span>
+                  <span id="rp-trades-count" class="rp-count-badge">0</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Replay Simulator Popover: Account & Commission Settings -->
+            <div id="rp-account-popover" class="rp-popover rp-account-popover hidden" role="dialog" aria-label="Account Settings">
+              <div class="rp-pop-hdr">
+                <div>
+                  <div class="rp-pop-title">Simulated Account Settings</div>
+                  <div class="rp-pop-sub">Customize capital, commission ($/lot), swap &amp; leverage</div>
+                </div>
+                <button id="rp-account-close" class="rp-pop-close" type="button" aria-label="Close">×</button>
+              </div>
+              <div id="rp-pair-spec-card" class="rp-pair-spec-card">
+                <div class="rp-psc-row">
+                  <strong id="rp-spec-symbol">PAIR</strong>
+                  <span id="rp-spec-pip">10 pips @ 1 lot: --</span>
+                </div>
+                <div id="rp-spec-swap-line" class="rp-psc-sub">Swap L: -- · S: -- · Loading MT5 specs...</div>
+              </div>
+              <label class="rp-check-row">
+                <input id="rp-cfg-live-specs" type="checkbox" checked />
+                <span>Use live broker MT5 swap &amp; spread per pair</span>
+              </label>
+              <div class="rp-pop-grid">
+                <label class="rp-field">
+                  <span>Balance (USD)</span>
+                  <input id="rp-cfg-balance" type="number" min="10" step="50" value="1000" />
+                </label>
+                <label class="rp-field">
+                  <span>Commission ($ / lot)</span>
+                  <input id="rp-cfg-commission" type="number" min="0" step="0.5" value="8" />
+                </label>
+                <label class="rp-field">
+                  <span>Leverage</span>
+                  <select id="rp-cfg-leverage">
+                    <option value="30">1:30</option>
+                    <option value="50">1:50</option>
+                    <option value="100">1:100</option>
+                    <option value="200">1:200</option>
+                    <option value="500" selected>1:500</option>
+                  </select>
+                </label>
+                <label class="rp-field">
+                  <span>Spread (pts)</span>
+                  <input id="rp-cfg-spread" type="number" min="0" max="5000" step="1" value="10" />
+                </label>
+                <label class="rp-field">
+                  <span>Swap Long ($/lot/night)</span>
+                  <input id="rp-cfg-swap-long" type="number" step="0.25" value="-4.50" />
+                </label>
+                <label class="rp-field">
+                  <span>Swap Short ($/lot/night)</span>
+                  <input id="rp-cfg-swap-short" type="number" step="0.25" value="-1.50" />
+                </label>
+              </div>
+              <div class="rp-pop-note">
+                Commission deducts at open. Profit &amp; pip values scale dynamically by each pair's contract size and quote currency. Stop-out triggers at 50% margin level.
+              </div>
+              <div class="rp-pop-actions">
+                <button id="rp-reset-account-btn" class="rp-btn rp-danger-outline" type="button">Reset Account</button>
+                <button id="rp-cfg-apply-btn" class="rp-btn rp-primary-btn" type="button">Apply Settings</button>
+              </div>
+            </div>
+
+            <!-- Replay Simulator Popover: Manual SL / TP Entry -->
+            <div id="rp-sltp-popover" class="rp-popover rp-sltp-popover hidden" role="dialog" aria-label="Manual Stop Loss and Take Profit">
+              <div class="rp-pop-hdr">
+                <div>
+                  <div id="rp-sltp-title" class="rp-pop-title">Order SL / TP</div>
+                  <div id="rp-sltp-sub" class="rp-pop-sub">Type exact price levels or drag lines on chart</div>
+                </div>
+                <button id="rp-sltp-close" class="rp-pop-close" type="button" aria-label="Close">×</button>
+              </div>
+              <label class="rp-field rp-field-full">
+                <span>Apply To</span>
+                <select id="rp-sltp-target-select"></select>
+              </label>
+              <div class="rp-pop-grid rp-sltp-fields">
+                <label class="rp-field">
+                  <span class="rp-field-head">
+                    <span>Stop Loss Price</span>
+                    <em id="rp-sl-est" class="rp-est-neg">--</em>
+                  </span>
+                  <div class="rp-input-clear">
+                    <input id="rp-sl-input" type="number" step="any" placeholder="None" />
+                    <button id="rp-sl-clear-btn" type="button" title="Clear Stop Loss">×</button>
+                  </div>
+                </label>
+                <label class="rp-field">
+                  <span class="rp-field-head">
+                    <span>Take Profit Price</span>
+                    <em id="rp-tp-est" class="rp-est-pos">--</em>
+                  </span>
+                  <div class="rp-input-clear">
+                    <input id="rp-tp-input" type="number" step="any" placeholder="None" />
+                    <button id="rp-tp-clear-btn" type="button" title="Clear Take Profit">×</button>
+                  </div>
+                </label>
+              </div>
+              <div id="rp-sltp-error" class="rp-form-error hidden"></div>
+              <div class="rp-pop-actions">
+                <button id="rp-pos-be-btn" class="rp-btn hidden" type="button">Break Even</button>
+                <button id="rp-pos-close-btn" class="rp-btn rp-danger-outline hidden" type="button">Close Trade</button>
+                <button id="rp-preset-sell-btn" class="rp-trade-btn rp-sell-btn hidden" type="button">Sell @ Bid</button>
+                <button id="rp-preset-buy-btn" class="rp-trade-btn rp-buy-btn hidden" type="button">Buy @ Ask</button>
+                <button id="rp-sltp-apply-btn" class="rp-btn rp-primary-btn" type="button">Apply</button>
+              </div>
+            </div>
+
+            <!-- Replay Simulator Drawer: Positions, History & Statement -->
+            <div id="rp-trades-popover" class="rp-popover rp-trades-popover hidden" role="dialog" aria-label="Simulated Trades and Account Ledger">
+              <div class="rp-pop-hdr">
+                <div>
+                  <div class="rp-pop-title">Account &amp; Orders</div>
+                  <div id="rp-stmt-summary" class="rp-pop-sub">Balance $1,000.00 · Equity $1,000.00 · Free Margin $1,000.00</div>
+                </div>
+                <div class="rp-pop-hdr-right">
+                  <button id="rp-close-all-btn" class="rp-btn rp-danger-outline hidden" type="button">Close All</button>
+                  <button id="rp-trades-close" class="rp-pop-close" type="button" aria-label="Close">×</button>
+                </div>
+              </div>
+              <div class="rp-stmt-stats">
+                <div class="rp-stat"><span>Realized</span><strong id="rp-stat-realized">$0.00</strong></div>
+                <div class="rp-stat"><span>Floating</span><strong id="rp-stat-floating">$0.00</strong></div>
+                <div class="rp-stat"><span>Margin</span><strong id="rp-stat-margin">$0.00</strong></div>
+                <div class="rp-stat"><span>Margin Lvl</span><strong id="rp-stat-mlevel">--</strong></div>
+                <div class="rp-stat"><span>Commission</span><strong id="rp-stat-comm">$0.00</strong></div>
+                <div class="rp-stat"><span>Swap</span><strong id="rp-stat-swap">$0.00</strong></div>
+                <div class="rp-stat"><span>Win Rate</span><strong id="rp-stat-winrate">--</strong></div>
+              </div>
+              <div class="rp-tabs">
+                <button id="rp-tab-open" class="rp-tab active" type="button">Open Positions (0)</button>
+                <button id="rp-tab-history" class="rp-tab" type="button">Trade History (0)</button>
+              </div>
+              <div id="rp-trades-list" class="rp-trades-list"></div>
+            </div>
+
+            <!-- Live Market Demo Trading Bar (hidden unless enabled via bottom bar) -->
+            <div id="live-demo-bar" class="replay-bar live-demo-bar hidden" role="toolbar" aria-label="Live Market Demo Trading Simulator">
+              <div class="rp-row">
+                <span class="live-demo-badge" title="Simulated Live Market Demo Account">LIVE DEMO</span>
+
+                <button id="ld-account-btn" class="rp-account-chip" type="button" title="Edit Balance, Commission, Leverage &amp; Swap Settings">
+                  <span class="rp-acc-kv"><span>Bal</span><strong id="ld-bal-text">$1,000.00</strong></span>
+                  <span class="rp-acc-kv"><span>Eq</span><strong id="ld-eq-text">$1,000.00</strong></span>
+                  <span id="ld-pnl-pill" class="rp-pnl-pill">$0.00</span>
+                  <span id="ld-comm-tag" class="rp-comm-tag">$8/lot</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3"></circle>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                  </svg>
+                </button>
+
+                <span class="rp-sep" aria-hidden="true"></span>
+
+                <div class="rp-lot-box" title="Order Volume (Lots)">
+                  <button id="ld-lot-dec-btn" class="rp-lot-step" type="button" aria-label="Decrease lot size">−</button>
+                  <input
+                    id="ld-lots-input"
+                    class="rp-lots-input"
+                    type="number"
+                    min="0.01"
+                    max="100"
+                    step="0.01"
+                    value="0.10"
+                    aria-label="Order Lot Size"
+                  />
+                  <button id="ld-lot-inc-btn" class="rp-lot-step" type="button" aria-label="Increase lot size">+</button>
+                </div>
+
+                <span class="rp-sep" aria-hidden="true"></span>
+
+                <button id="ld-sltp-btn" class="rp-btn rp-sltp-btn" type="button" title="Set Manual Stop Loss &amp; Take Profit">
+                  <span>SL / TP</span>
+                  <span id="ld-sltp-dot" class="rp-preset-dot hidden" aria-hidden="true"></span>
+                </button>
+
+                <button id="ld-trades-btn" class="rp-btn rp-trades-btn" type="button" title="Open Positions, Trade History &amp; Account Statement">
+                  <span>Trades</span>
+                  <span id="ld-trades-count" class="rp-count-badge">0</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Live Demo Popover: Account & Commission Settings -->
+            <div id="ld-account-popover" class="rp-popover rp-account-popover hidden" role="dialog" aria-label="Live Demo Account Settings">
+              <div class="rp-pop-hdr">
+                <div>
+                  <div class="rp-pop-title">Live Demo Account Settings</div>
+                  <div class="rp-pop-sub">Customize capital, commission ($/lot), swap &amp; leverage</div>
+                </div>
+                <button id="ld-account-close" class="rp-pop-close" type="button" aria-label="Close">×</button>
+              </div>
+              <div id="ld-pair-spec-card" class="rp-pair-spec-card">
+                <div class="rp-psc-row">
+                  <strong id="ld-spec-symbol">PAIR</strong>
+                  <span id="ld-spec-pip">10 pips @ 1 lot: --</span>
+                </div>
+                <div id="ld-spec-swap-line" class="rp-psc-sub">Swap L: -- · S: -- · Loading MT5 specs...</div>
+              </div>
+              <label class="rp-check-row">
+                <input id="ld-cfg-live-specs" type="checkbox" checked />
+                <span>Use live broker MT5 swap &amp; spread per pair</span>
+              </label>
+              <div class="rp-pop-grid">
+                <label class="rp-field">
+                  <span>Balance (USD)</span>
+                  <input id="ld-cfg-balance" type="number" min="10" step="50" value="1000" />
+                </label>
+                <label class="rp-field">
+                  <span>Commission ($ / lot)</span>
+                  <input id="ld-cfg-commission" type="number" min="0" step="0.5" value="8" />
+                </label>
+                <label class="rp-field">
+                  <span>Leverage</span>
+                  <select id="ld-cfg-leverage">
+                    <option value="30">1:30</option>
+                    <option value="50">1:50</option>
+                    <option value="100">1:100</option>
+                    <option value="200">1:200</option>
+                    <option value="500" selected>1:500</option>
+                  </select>
+                </label>
+                <label class="rp-field">
+                  <span>Spread (pts)</span>
+                  <input id="ld-cfg-spread" type="number" min="0" max="5000" step="1" value="10" />
+                </label>
+                <label class="rp-field">
+                  <span>Swap Long ($/lot/night)</span>
+                  <input id="ld-cfg-swap-long" type="number" step="0.25" value="-4.50" />
+                </label>
+                <label class="rp-field">
+                  <span>Swap Short ($/lot/night)</span>
+                  <input id="ld-cfg-swap-short" type="number" step="0.25" value="-1.50" />
+                </label>
+              </div>
+              <div class="rp-pop-note">
+                Commission deducts at open. Profit &amp; pip values scale dynamically by each pair's contract size and quote currency. Stop-out triggers at 50% margin level.
+              </div>
+              <div class="rp-pop-actions">
+                <button id="ld-reset-account-btn" class="rp-btn rp-danger-outline" type="button">Reset Account</button>
+                <button id="ld-cfg-apply-btn" class="rp-btn rp-primary-btn" type="button">Apply Settings</button>
+              </div>
+            </div>
+
+            <!-- Live Demo Popover: Manual SL / TP Entry -->
+            <div id="ld-sltp-popover" class="rp-popover rp-sltp-popover hidden" role="dialog" aria-label="Manual Stop Loss and Take Profit">
+              <div class="rp-pop-hdr">
+                <div>
+                  <div id="ld-sltp-title" class="rp-pop-title">Order SL / TP</div>
+                  <div id="ld-sltp-sub" class="rp-pop-sub">Type exact price levels or drag lines on chart</div>
+                </div>
+                <button id="ld-sltp-close" class="rp-pop-close" type="button" aria-label="Close">×</button>
+              </div>
+              <label class="rp-field rp-field-full">
+                <span>Apply To</span>
+                <select id="ld-sltp-target-select"></select>
+              </label>
+              <div class="rp-pop-grid rp-sltp-fields">
+                <label class="rp-field">
+                  <span class="rp-field-head">
+                    <span>Stop Loss Price</span>
+                    <em id="ld-sl-est" class="rp-est-neg">--</em>
+                  </span>
+                  <div class="rp-input-clear">
+                    <input id="ld-sl-input" type="number" step="any" placeholder="None" />
+                    <button id="ld-sl-clear-btn" type="button" title="Clear Stop Loss">×</button>
+                  </div>
+                </label>
+                <label class="rp-field">
+                  <span class="rp-field-head">
+                    <span>Take Profit Price</span>
+                    <em id="ld-tp-est" class="rp-est-pos">--</em>
+                  </span>
+                  <div class="rp-input-clear">
+                    <input id="ld-tp-input" type="number" step="any" placeholder="None" />
+                    <button id="ld-tp-clear-btn" type="button" title="Clear Take Profit">×</button>
+                  </div>
+                </label>
+              </div>
+              <div id="ld-sltp-error" class="rp-form-error hidden"></div>
+              <div class="rp-pop-actions">
+                <button id="ld-pos-be-btn" class="rp-btn hidden" type="button">Break Even</button>
+                <button id="ld-pos-close-btn" class="rp-btn rp-danger-outline hidden" type="button">Close Trade</button>
+                <button id="ld-preset-sell-btn" class="rp-trade-btn rp-sell-btn hidden" type="button">Sell @ Bid</button>
+                <button id="ld-preset-buy-btn" class="rp-trade-btn rp-buy-btn hidden" type="button">Buy @ Ask</button>
+                <button id="ld-sltp-apply-btn" class="rp-btn rp-primary-btn" type="button">Apply</button>
+              </div>
+            </div>
+
+            <!-- Live Demo Drawer: Positions, History & Statement -->
+            <div id="ld-trades-popover" class="rp-popover rp-trades-popover hidden" role="dialog" aria-label="Live Demo Trades and Account Ledger">
+              <div class="rp-pop-hdr">
+                <div>
+                  <div class="rp-pop-title">Live Demo Account &amp; Orders</div>
+                  <div id="ld-stmt-summary" class="rp-pop-sub">Balance $1,000.00 · Equity $1,000.00 · Free Margin $1,000.00</div>
+                </div>
+                <div class="rp-pop-hdr-right">
+                  <button id="ld-close-all-btn" class="rp-btn rp-danger-outline hidden" type="button">Close All</button>
+                  <button id="ld-trades-close" class="rp-pop-close" type="button" aria-label="Close">×</button>
+                </div>
+              </div>
+              <div class="rp-stmt-stats">
+                <div class="rp-stat"><span>Realized</span><strong id="ld-stat-realized">$0.00</strong></div>
+                <div class="rp-stat"><span>Floating</span><strong id="ld-stat-floating">$0.00</strong></div>
+                <div class="rp-stat"><span>Margin</span><strong id="ld-stat-margin">$0.00</strong></div>
+                <div class="rp-stat"><span>Margin Lvl</span><strong id="ld-stat-mlevel">--</strong></div>
+                <div class="rp-stat"><span>Commission</span><strong id="ld-stat-comm">$0.00</strong></div>
+                <div class="rp-stat"><span>Swap</span><strong id="ld-stat-swap">$0.00</strong></div>
+                <div class="rp-stat"><span>Win Rate</span><strong id="ld-stat-winrate">--</strong></div>
+              </div>
+              <div class="rp-tabs">
+                <button id="ld-tab-open" class="rp-tab active" type="button">Open Positions (0)</button>
+                <button id="ld-tab-history" class="rp-tab" type="button">Trade History (0)</button>
+              </div>
+              <div id="ld-trades-list" class="rp-trades-list"></div>
+            </div>
+
+            <!-- MT5 Connection Banner (only when disconnected) -->
+            <div id="connection-banner" class="connection-banner hidden">
+              <span id="connection-banner-text">No MetaTrader 5 terminal is running. Open MetaTrader 5 and log in to stream live prices.</span>
+              <button id="retry-connect-btn" class="tb-btn">Retry</button>
+            </div>
+
+            <!-- Action Toast Feedback -->
+            <div id="app-toast" class="app-toast hidden" role="status" aria-live="polite"></div>
+          </div>
+
+          <!-- TradingView / Vela Style Bottom Bar (Live Clock & Custom Timezone Picker) -->
+          <footer id="chart-bottombar" class="chart-bottombar" aria-label="Chart Timezone and Live Clock">
+            <div class="bottombar-left">
+              <div id="tz-quick-group" class="tz-quick-group" role="group" aria-label="Quick Timezones"></div>
+              <span class="bottombar-sep" aria-hidden="true"></span>
+              <button
+                id="live-demo-toggle-btn"
+                class="tz-quick-chip live-demo-toggle-btn"
+                type="button"
+                title="Toggle Live Market Demo Trading Account"
+                aria-pressed="false"
+              >
+                <span class="live-demo-dot" aria-hidden="true"></span>
+                <span id="live-demo-toggle-label">Demo Trading</span>
+              </button>
+            </div>
+            <div class="bottombar-right">
+              <button
+                id="tz-picker-btn"
+                class="tz-picker-btn"
+                type="button"
+                title="Change Chart Timezone or Set Custom Time"
+                aria-haspopup="dialog"
+                aria-expanded="false"
+              >
+                <span id="tz-clock-text" class="tz-clock-text">--:--:--</span>
+                <span id="tz-label-text" class="tz-label-text">UTC</span>
+                <span class="tz-caret">▾</span>
+              </button>
+            </div>
+          </footer>
+        </div>
+
+        <!-- Collapsible Right Watchlist Panel -->
+        <aside id="watchlist-panel" class="watchlist-panel">
+          <div class="wl-header">
+            <span class="wl-title">Watchlist</span>
+            <div class="wl-header-actions">
+              <button id="wl-add-btn" class="wl-icon-btn" title="Add Symbol to Watchlist">+</button>
+              <button id="wl-close-btn" class="ai-hdr-btn" title="Close Watchlist">×</button>
+            </div>
+          </div>
+          <div id="wl-add-box" class="wl-add-box hidden">
+            <input
+              id="wl-search-input"
+              type="text"
+              placeholder="Add MT5 symbol..."
+              autocomplete="off"
+            />
+            <div id="wl-search-results" class="wl-search-results"></div>
+          </div>
+          <div class="wl-cols">
+            <span>Symbol</span>
+            <span class="num">Last</span>
+            <span class="num">Chg %</span>
+          </div>
+          <div id="wl-list" class="wl-list"></div>
+        </aside>
+
+        <!-- Collapsible News & Analysis Panel -->
+        <aside id="news-panel" class="news-panel hidden">
+          <div class="news-header">
+            <div class="news-title-wrap">
+              <span class="news-title">News &amp; Analysis</span>
+              <span id="news-pair-badge" class="news-pair-badge">EURUSD</span>
+            </div>
+            <div class="news-header-actions">
+              <button id="news-sources-btn" class="ai-hdr-btn" title="Manage News Sources (Economies.com, FXStreet, Custom)">Sources</button>
+              <button id="news-refresh-btn" class="ai-hdr-btn" title="Refresh Live News &amp; Analysis">↻</button>
+              <button id="news-close-btn" class="ai-hdr-btn" title="Close News Panel">×</button>
+            </div>
+          </div>
+
+          <div class="news-filters-bar">
+            <div class="news-cat-tabs" role="tablist" aria-label="News Category">
+              <button class="news-cat-btn active" data-cat="all" role="tab" aria-selected="true">All</button>
+              <button class="news-cat-btn" data-cat="analysis" role="tab" aria-selected="false">Analysis</button>
+              <button class="news-cat-btn" data-cat="news" role="tab" aria-selected="false">News</button>
+            </div>
+            <select id="news-hours-select" class="news-select" title="Time Window">
+              <option value="6">Last 6h</option>
+              <option value="12">Last 12h</option>
+              <option value="24" selected>Last 24h</option>
+              <option value="48">Last 48h</option>
+              <option value="168">Last 1 week</option>
+              <option value="720">Last 1 month</option>
+            </select>
+          </div>
+
+          <div class="news-search-bar">
+            <input
+              id="news-search-input"
+              type="text"
+              placeholder="Filter headlines (e.g. CPI, ECB, Fed, support)..."
+              autocomplete="off"
+            />
+            <button
+              id="news-pair-scope-btn"
+              type="button"
+              class="news-scope-btn active"
+              title="Toggle between active chart pair only vs all markets"
+            >
+              Pair Only
+            </button>
+          </div>
+
+          <div class="news-sources-strip">
+            <span id="news-sources-summary" class="news-sources-summary">Sources: Economies.com, FXStreet</span>
+            <button id="news-add-source-quick" type="button" class="news-link-btn">+ Add Source</button>
+          </div>
+
+          <div id="news-status-banner" class="news-status-banner hidden"></div>
+          <div id="news-list" class="news-list"></div>
+        </aside>
+
+        <!-- Collapsible Gemini AI Copilot Panel -->
+        <aside id="ai-panel" class="ai-panel hidden">
+          <div class="ai-header">
+            <div class="ai-title-wrap">
+              <svg class="ai-sparkle" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10Z"></path>
+              </svg>
+              <span class="ai-title">Gemini</span>
+            </div>
+            <div class="ai-header-actions">
+              <button id="ai-skills-btn" class="ai-hdr-btn" title="Manage Saved Skills">Skills</button>
+              <button id="ai-key-toggle-btn" class="ai-hdr-btn" title="API Key Settings">Key</button>
+              <button id="ai-new-chat-btn" class="ai-hdr-btn" title="New Conversation">↺</button>
+              <button id="ai-close-btn" class="ai-hdr-btn" title="Close Gemini Panel">×</button>
+            </div>
+          </div>
+
+          <div class="ai-controls-bar">
+            <select id="ai-model-select" class="ai-select" title="Select Gemini Model"></select>
+            <select id="ai-thinking-select" class="ai-select ai-thinking-select" title="Thinking Level">
+              <option value="XHIGH" selected>XHigh</option>
+              <option value="HIGH">High</option>
+              <option value="MEDIUM">Medium</option>
+              <option value="LOW">Low</option>
+            </select>
+          </div>
+
+          <div id="ai-custom-model-row" class="ai-custom-model-row hidden">
+            <input id="ai-custom-model-input" type="text" placeholder="Enter custom Gemini model ID..." autocomplete="off" />
+            <button id="ai-custom-model-save" class="sm-btn">Use</button>
+          </div>
+
+          <div id="ai-key-box" class="ai-key-box hidden">
+            <div class="ai-key-top">
+              <span id="ai-key-status" class="ai-key-status">API key required</span>
+              <button id="ai-key-clear-btn" class="ind-mini-btn danger hidden">Clear</button>
+            </div>
+            <div class="ai-key-row">
+              <input id="ai-key-input" type="password" placeholder="Paste Google AI Studio API key..." autocomplete="off" />
+              <button id="ai-key-save-btn" class="tb-btn primary">Save</button>
+            </div>
+          </div>
+
+          <div id="ai-skills-strip" class="ai-skills-strip"></div>
+
+          <div id="ai-messages" class="ai-messages"></div>
+
+          <div id="ai-snapshot-preview" class="ai-snapshot-preview hidden">
+            <img id="ai-snapshot-img" alt="Chart snapshot attachment" />
+            <span class="ai-snapshot-label">Chart snapshot attached</span>
+            <button id="ai-snapshot-remove-btn" class="wl-icon-btn" title="Remove snapshot">×</button>
+          </div>
+
+          <div class="ai-composer">
+            <div class="ai-composer-tools">
+              <div class="ai-composer-left">
+                <button id="ai-snapshot-btn" class="sm-btn" title="Capture live chart snapshot for visual analysis">📷 Snapshot</button>
+                <button id="ai-news-btn" class="sm-btn" title="Fetch &amp; analyze latest news/analysis and charts for the active pair">📰 News &amp; Analysis</button>
+              </div>
+              <span id="ai-busy-label" class="ai-busy-label hidden">Thinking...</span>
+            </div>
+            <div class="ai-input-row">
+              <textarea
+                id="ai-prompt-input"
+                rows="2"
+                placeholder="Ask Gemini to analyze chart, draw levels, switch symbol/TF, write Pine, or @Skill..."
+              ></textarea>
+              <button id="ai-send-btn" class="tb-btn primary ai-send-btn">Send</button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- TradingView-Style Right Icon Dock Rail -->
+        <nav id="right-dock-rail" class="right-rail" aria-label="Right Sidebar Panels">
+          <button
+            id="rail-watchlist-btn"
+            type="button"
+            class="right-rail-btn active"
+            data-panel="watchlist"
+            data-tooltip="Watchlist"
+            title="Watchlist"
+            aria-label="Watchlist"
+            aria-pressed="true"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 4.5A1.5 1.5 0 0 1 6.5 3h11A1.5 1.5 0 0 1 19 4.5v16l-7-3.8-7 3.8v-16Z"></path>
+              <path d="M9 8.5h6"></path>
+              <path d="M9 12h4"></path>
+            </svg>
+          </button>
+
+          <button
+            id="rail-news-btn"
+            type="button"
+            class="right-rail-btn"
+            data-panel="news"
+            data-tooltip="News &amp; Analysis"
+            title="News &amp; Analysis"
+            aria-label="News and Analysis"
+            aria-pressed="false"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 11a9 9 0 0 1 9 9"></path>
+              <path d="M4 4a16 16 0 0 1 16 16"></path>
+              <circle cx="5" cy="19" r="1.3" fill="currentColor"></circle>
+            </svg>
+            <span id="news-count-badge" class="rail-badge hidden">0</span>
+          </button>
+
+          <button
+            id="rail-gemini-btn"
+            type="button"
+            class="right-rail-btn right-rail-gemini"
+            data-panel="gemini"
+            data-tooltip="Gemini Copilot"
+            title="Gemini AI Copilot"
+            aria-label="Gemini AI Copilot"
+            aria-pressed="false"
+          >
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10Z"></path>
+            </svg>
+          </button>
+
+          <button
+            id="rail-update-btn"
+            type="button"
+            class="right-rail-btn right-rail-update"
+            data-tooltip="Checking for updates..."
+            title="Checking for updates..."
+            aria-label="OpenView Updates"
+            disabled
+          >
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+              <path d="M3 3v5h5"></path>
+              <path d="M12 8v7"></path>
+              <path d="m9.5 12.5 2.5 2.5 2.5-2.5"></path>
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path>
+            </svg>
+            <span id="update-rail-badge" class="rail-badge update-dot hidden" aria-hidden="true"></span>
+          </button>
+        </nav>
+      </main>
+    </div>
+
+    <!-- Symbol Search Modal -->
+    <div id="symbol-modal" class="modal-backdrop hidden">
+      <div class="modal symbol-modal">
+        <div class="modal-header">
+          <span>Select MT5 Symbol</span>
+          <button id="symbol-modal-close" class="modal-close">✕</button>
+        </div>
+        <div class="modal-search-wrap">
+          <input
+            id="symbol-search-input"
+            type="text"
+            placeholder="Search Market Watch or all broker symbols (e.g. EURUSD, XAUUSD, US500)..."
+            autocomplete="off"
+          />
+        </div>
+        <div id="symbol-search-meta" class="modal-meta">Market Watch symbols</div>
+        <div id="symbol-search-list" class="symbol-list"></div>
+      </div>
+    </div>
+
+    <!-- MT5 Terminal Switcher Dropdown (fixed outside .topbar so overflow never clips it) -->
+    <div id="terminal-menu" class="terminal-menu hidden" role="menu" aria-label="MT5 Terminals">
+      <div class="tm-header">
+        <div class="tm-header-text">
+          <span class="tm-title">MT5 Terminals</span>
+          <span id="tm-subtitle" class="tm-subtitle">Scanning running MT5 terminals…</span>
+        </div>
+        <button id="tm-refresh-btn" type="button" class="tm-refresh-btn" title="Rescan running MT5 terminals">↻</button>
+      </div>
+      <div id="tm-list" class="tm-list"></div>
+      <div class="tm-footer">Default terminal connects automatically on launch.</div>
+    </div>
+
+    <!-- Chart Style Popover Menu (fixed outside .topbar so overflow never clips it) -->
+    <div id="chart-style-menu" class="chart-style-menu hidden" role="menu" aria-label="Chart Style">
+      <button class="chart-style-item" data-style="candles" role="menuitem"><span>Candles</span><span class="cs-tag">OHLC</span></button>
+      <button class="chart-style-item" data-style="hollow" role="menuitem"><span>Hollow Candles</span><span class="cs-tag">Hollow</span></button>
+      <button class="chart-style-item" data-style="bars" role="menuitem"><span>Bars</span><span class="cs-tag">HLC</span></button>
+      <button class="chart-style-item" data-style="line" role="menuitem"><span>Line</span></button>
+      <button class="chart-style-item" data-style="linemarkers" role="menuitem"><span>Line with Markers</span></button>
+      <button class="chart-style-item" data-style="stepline" role="menuitem"><span>Step Line</span></button>
+      <button class="chart-style-item" data-style="area" role="menuitem"><span>Area</span></button>
+      <button class="chart-style-item" data-style="baseline" role="menuitem"><span>Baseline</span></button>
+      <button class="chart-style-item" data-style="columns" role="menuitem"><span>Columns</span></button>
+      <button class="chart-style-item" data-style="heikinashi" role="menuitem"><span>Heikin Ashi</span></button>
+    </div>
+
+    <!-- Indicators Modal (Built-in & Pine Script) -->
+    <div id="indicators-modal" class="modal-backdrop hidden">
+      <div class="modal indicators-modal">
+        <div class="modal-header">
+          <div class="ind-header-left">
+            <span>Indicators</span>
+            <div class="ind-tabs" role="tablist">
+              <button id="ind-tab-builtin-btn" class="ind-tab-btn active" role="tab" aria-selected="true">
+                Built-in
+              </button>
+              <button id="ind-tab-pine-btn" class="ind-tab-btn" role="tab" aria-selected="false">
+                Pine Script (v5 / v6)
+              </button>
+            </div>
+          </div>
+          <button id="indicators-modal-close" class="modal-close">✕</button>
+        </div>
+
+        <div id="ind-builtin-pane" class="ind-builtin-pane">
+          <div class="ind-builtin-toolbar">
+            <input
+              id="ind-builtin-search"
+              type="text"
+              placeholder="Search indicators (e.g. Moving Average, RSI, Stochastic, Bollinger, Volume, VWAP)..."
+              autocomplete="off"
+            />
+            <span id="ind-builtin-count" class="ind-builtin-count"></span>
+          </div>
+
+          <div id="ind-onchart-section" class="ind-onchart-section hidden">
+            <div class="ind-onchart-header">
+              <span>On Chart</span>
+              <span id="ind-onchart-total" class="ind-onchart-total"></span>
+            </div>
+            <div id="ind-onchart-list" class="ind-onchart-list"></div>
+          </div>
+
+          <div id="ind-cat-bar" class="ind-cat-bar"></div>
+          <div id="ind-builtin-list" class="ind-builtin-list"></div>
+        </div>
+
+        <div id="ind-pine-pane" class="ind-body hidden">
+          <div class="ind-sidebar">
+            <div class="ind-sidebar-header">
+              <span>Saved Scripts</span>
+              <button id="ind-new-btn" class="sm-btn">+ New</button>
+            </div>
+            <div id="ind-saved-list" class="ind-saved-list"></div>
+          </div>
+          <div class="ind-editor-pane">
+            <div class="ind-form-row">
+              <label for="ind-name-input">Indicator Name</label>
+              <input id="ind-name-input" type="text" placeholder="e.g. EMA 20 / 50" />
+            </div>
+            <div class="ind-form-row flex-1">
+              <label for="ind-code-input">Pine Script Code</label>
+              <textarea
+                id="ind-code-input"
+                spellcheck="false"
+                placeholder="//@version=5&#10;indicator(&quot;EMA 20&quot;, overlay=true)&#10;plot(ta.ema(close, 20), color=color.orange, linewidth=2)"
+              ></textarea>
+            </div>
+            <div id="ind-error-box" class="ind-error-box hidden"></div>
+            <div class="ind-actions">
+              <button id="ind-save-only-btn" class="tb-btn">Save</button>
+              <button id="ind-apply-btn" class="tb-btn primary">Save &amp; Apply to Chart</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Gemini Skills Modal -->
+    <div id="skills-modal" class="modal-backdrop hidden">
+      <div class="modal indicators-modal skills-modal">
+        <div class="modal-header">
+          <span>Gemini Skills (Saved Trading Prompts / Playbooks)</span>
+          <button id="skills-modal-close" class="modal-close">✕</button>
+        </div>
+        <div class="ind-body">
+          <div class="ind-sidebar">
+            <div class="ind-sidebar-header">
+              <span>Saved Skills</span>
+              <button id="skill-new-btn" class="sm-btn">+ New</button>
+            </div>
+            <div id="skill-saved-list" class="ind-saved-list"></div>
+          </div>
+          <div class="ind-editor-pane">
+            <div class="ind-form-row">
+              <label for="skill-name-input">Skill Name</label>
+              <input id="skill-name-input" type="text" placeholder="e.g. SMC Liquidity Rules" />
+            </div>
+            <div class="ind-form-row">
+              <label for="skill-desc-input">Short Description (optional)</label>
+              <input id="skill-desc-input" type="text" placeholder="e.g. Checklist for HTF bias and SNR entry zones" />
+            </div>
+            <div class="ind-form-row flex-1">
+              <label for="skill-instructions-input">Skill Instructions (paste your Gemini Skill or SKILL.md rules)</label>
+              <textarea
+                id="skill-instructions-input"
+                spellcheck="false"
+                placeholder="Describe rules, confirmation steps, drawing colors, risk/structure criteria..."
+              ></textarea>
+            </div>
+            <div id="skill-error-box" class="ind-error-box hidden"></div>
+            <div class="ind-actions">
+              <button id="skill-save-btn" class="tb-btn primary">Save &amp; Enable Skill</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- News Article & Attached Chart Reader Modal -->
+    <div id="news-article-modal" class="modal-backdrop hidden">
+      <div class="modal news-article-modal">
+        <div class="modal-header">
+          <div class="news-modal-meta-hdr">
+            <span id="news-art-category" class="news-type-pill">Analysis</span>
+            <span id="news-art-source" class="news-source-pill">Economies.com</span>
+            <span id="news-art-time" class="news-modal-time"></span>
+          </div>
+          <button id="news-article-close" class="modal-close">✕</button>
+        </div>
+        <div id="news-article-body" class="news-article-body"></div>
+        <div class="news-article-footer">
+          <button id="news-art-ask-gemini" type="button" class="tb-btn gemini-btn">
+            <span>✨ Ask Gemini About This</span>
+          </button>
+          <a id="news-art-external-link" class="tb-btn primary" href="#" target="_blank" rel="noopener noreferrer">
+            Open Original ↗
+          </a>
+        </div>
+      </div>
+    </div>
+
+    <!-- News Sources Manager Modal -->
+    <div id="news-sources-modal" class="modal-backdrop hidden">
+      <div class="modal news-sources-modal">
+        <div class="modal-header">
+          <span>News &amp; Analysis Sources</span>
+          <button id="news-sources-close" class="modal-close">✕</button>
+        </div>
+        <div class="news-sources-modal-body">
+          <div class="news-sec-label">Default Sources</div>
+          <div id="news-builtins-list" class="news-src-list"></div>
+
+          <div class="news-sec-label" style="margin-top: 12px;">Custom Added Sources</div>
+          <div id="news-custom-list" class="news-src-list"></div>
+
+          <form id="news-add-source-form" class="news-add-form">
+            <div class="news-sec-label">Add New Source (RSS / Atom Feed or Website URL)</div>
+            <div class="news-add-grid">
+              <input id="news-src-url-input" type="url" placeholder="https://example.com/rss.xml or website URL" required autocomplete="off" />
+              <input id="news-src-name-input" type="text" placeholder="Display name (optional)" autocomplete="off" />
+              <select id="news-src-cat-select" title="Source content type">
+                <option value="all" selected>Auto (News &amp; Analysis)</option>
+                <option value="analysis">Analysis Only</option>
+                <option value="news">News Only</option>
+              </select>
+              <button id="news-src-submit-btn" type="submit" class="tb-btn primary">Test &amp; Add</button>
+            </div>
+            <div id="news-src-feedback" class="news-src-feedback hidden"></div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- Attached Analysis Chart Lightbox -->
+    <div id="news-chart-lightbox" class="news-lightbox hidden" role="dialog" aria-modal="true" aria-label="Analysis Chart Viewer">
+      <div class="news-lightbox-bar">
+        <span id="news-lightbox-caption" class="news-lightbox-caption">Analysis Chart</span>
+        <div class="news-lightbox-actions">
+          <button id="news-lightbox-prev" type="button" class="ai-hdr-btn hidden">‹ Prev</button>
+          <button id="news-lightbox-next" type="button" class="ai-hdr-btn hidden">Next ›</button>
+          <button id="news-lightbox-zoom" type="button" class="ai-hdr-btn">Zoom</button>
+          <button id="news-lightbox-close" type="button" class="ai-hdr-btn">✕ Close</button>
+        </div>
+      </div>
+      <div id="news-lightbox-stage" class="news-lightbox-stage">
+        <img id="news-lightbox-img" alt="Technical analysis chart" />
+      </div>
+    </div>
+
+    <!-- App Update Modal -->
+    <div id="update-modal" class="modal-backdrop hidden">
+      <div class="modal update-modal">
+        <div class="modal-header">
+          <span>OpenView Update</span>
+          <button id="update-modal-close" class="modal-close" type="button">✕</button>
+        </div>
+        <div class="update-modal-body">
+          <div class="update-version-row">
+            <span id="update-current-ver" class="update-ver-pill">Current: v1.0.0</span>
+            <span class="update-ver-arrow">→</span>
+            <span id="update-latest-ver" class="update-ver-pill latest">New: v1.0.0</span>
+          </div>
+          <div id="update-status-msg" class="update-status-msg"></div>
+          <div id="update-notes-box" class="update-notes-box hidden"></div>
+          <div class="update-modal-actions">
+            <a id="update-release-link" class="tb-btn hidden" href="#" target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>
+            <button id="update-later-btn" class="tb-btn" type="button">Apply on Next Launch</button>
+            <button id="update-retry-btn" class="tb-btn primary hidden" type="button">Retry Download</button>
+            <button id="update-restart-btn" class="tb-btn primary" type="button">Restart &amp; Update Now</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

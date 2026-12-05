@@ -1,0 +1,27 @@
+# User-generated & personal runtime data (API keys, drawings, custom indicators, Gemini skills, MT5 account info)
+data/
+
+# Machine-local configuration & secrets
+config.json
+.env
+.env.*
+
+# Python virtual environments & caches
+.venv/
+backend/.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Node dependencies & built frontend bundle (prebuilt dist/ is attached to GitHub Releases)
+frontend/node_modules/
+frontend/dist/
+
+# Logs, OS & editor artifacts
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+release/

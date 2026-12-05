@@ -1,0 +1,8 @@
+{
+  "mt5_terminal_path": "",
+  "backend_host": "127.0.0.1",
+  "backend_port": 8765,
+  "frontend_port": 5173,
+  "github_repo": "",
+  "check_updates_on_launch": true
+}
