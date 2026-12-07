@@ -24,7 +24,9 @@ from config import (
 )
 
 _lock = threading.RLock()
-_watchlist_cache: list[str] | None = None
+_watchlist_state_cache: dict[str, Any] | None = None
+WATCHLIST_FLAG_COLORS = frozenset({"red", "orange", "yellow", "green", "cyan", "blue", "purple"})
+DEFAULT_WATCHLIST_SYMBOLS = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -168,36 +170,231 @@ def save_preferences(
         return payload
 
 
-def get_watchlist() -> list[str]:
-    global _watchlist_cache
+def _sanitize_watchlist_flag(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    return val if val in WATCHLIST_FLAG_COLORS else None
+
+
+def _sanitize_watchlist_label(raw: Any) -> str:
+    if raw is None:
+        return ""
+    return str(raw).strip()[:48]
+
+
+def _sanitize_watchlist_flag_names(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, str] = {}
+    for color, name in raw.items():
+        c = _sanitize_watchlist_flag(color)
+        if not c:
+            continue
+        cleaned = str(name or "").strip()[:32]
+        if cleaned:
+            result[c] = cleaned
+    return result
+
+
+def _sanitize_watchlist_items(raw_items: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, list):
+        return []
+    seen_symbols: set[str] = set()
+    seen_sections: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for raw in raw_items:
+        if isinstance(raw, str):
+            sym = raw.strip()
+            if sym and sym not in seen_symbols:
+                seen_symbols.add(sym)
+                items.append({
+                    "type": "symbol",
+                    "symbol": sym,
+                    "flag": None,
+                    "label": "",
+                })
+            continue
+        if not isinstance(raw, dict):
+            continue
+        item_type = str(raw.get("type") or "").strip().lower()
+        if item_type == "section":
+            raw_id = re.sub(r"[^A-Za-z0-9_-]", "", str(raw.get("id") or ""))
+            sec_id = raw_id or f"sec_{uuid.uuid4().hex[:10]}"
+            while sec_id in seen_sections:
+                sec_id = f"sec_{uuid.uuid4().hex[:10]}"
+            seen_sections.add(sec_id)
+            title = str(raw.get("title") or "").strip()[:60] or "Section"
+            items.append({
+                "type": "section",
+                "id": sec_id,
+                "title": title,
+                "collapsed": bool(raw.get("collapsed", False)),
+            })
+            continue
+
+        if item_type in ("symbol", "") and raw.get("symbol") is not None:
+            sym = str(raw.get("symbol") or "").strip()
+            if not sym or sym in seen_symbols:
+                continue
+            seen_symbols.add(sym)
+            items.append({
+                "type": "symbol",
+                "symbol": sym,
+                "flag": _sanitize_watchlist_flag(raw.get("flag")),
+                "label": _sanitize_watchlist_label(raw.get("label")),
+            })
+    return items
+
+
+def _extract_watchlist_symbols(items: list[dict[str, Any]]) -> list[str]:
+    return [item["symbol"] for item in items if item.get("type") == "symbol" and item.get("symbol")]
+
+
+def _clone_watchlist_state(state: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(json.dumps(state))
+
+
+def _normalize_watchlist_state(raw: Any) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+    raw_lists = data.get("lists")
+    lists: list[dict[str, Any]] = []
+    seen_list_ids: set[str] = set()
+
+    if isinstance(raw_lists, list) and len(raw_lists) > 0:
+        for idx, raw_list in enumerate(raw_lists):
+            if not isinstance(raw_list, dict):
+                continue
+            raw_id = re.sub(r"[^A-Za-z0-9_-]", "", str(raw_list.get("id") or ""))
+            lid = raw_id or ("default" if idx == 0 else f"wl_{uuid.uuid4().hex[:8]}")
+            while lid in seen_list_ids:
+                lid = f"wl_{uuid.uuid4().hex[:8]}"
+            seen_list_ids.add(lid)
+            name = str(raw_list.get("name") or "").strip()[:48] or (
+                "Watchlist" if idx == 0 else f"Watchlist {idx + 1}"
+            )
+            items = _sanitize_watchlist_items(raw_list.get("items"))
+            lists.append({
+                "id": lid,
+                "name": name,
+                "items": items,
+            })
+
+    if not lists:
+        legacy_symbols = data.get("symbols")
+        if not isinstance(legacy_symbols, list):
+            legacy_symbols = list(DEFAULT_WATCHLIST_SYMBOLS)
+        lists = [{
+            "id": "default",
+            "name": "Watchlist",
+            "items": _sanitize_watchlist_items(legacy_symbols),
+        }]
+
+    raw_active = str(data.get("active_id") or "").strip()
+    active_list = next((lst for lst in lists if lst["id"] == raw_active), lists[0])
+    flag_names = _sanitize_watchlist_flag_names(data.get("flag_names"))
+    return {
+        "active_id": active_list["id"],
+        "lists": lists,
+        "flag_names": flag_names,
+        "symbols": _extract_watchlist_symbols(active_list["items"]),
+    }
+
+
+def get_watchlist_state() -> dict[str, Any]:
+    global _watchlist_state_cache
     with _lock:
-        if _watchlist_cache is None:
-            data = _read_json(WATCHLIST_FILE, {"symbols": ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD"]})
-            raw = data.get("symbols", [])
+        if _watchlist_state_cache is None:
+            raw = _read_json(WATCHLIST_FILE, {"symbols": list(DEFAULT_WATCHLIST_SYMBOLS)})
+            _watchlist_state_cache = _normalize_watchlist_state(raw)
+        return _clone_watchlist_state(_watchlist_state_cache)
+
+
+def save_watchlist_state(
+    *,
+    active_id: str | None = None,
+    lists: list[dict[str, Any]] | None = None,
+    flag_names: dict[str, str] | None = None,
+    symbols: list[str] | None = None,
+) -> dict[str, Any]:
+    global _watchlist_state_cache
+    with _lock:
+        current = get_watchlist_state()
+        next_lists = current["lists"] if lists is None else lists
+        next_active = current["active_id"] if active_id is None else active_id
+        next_flag_names = current["flag_names"] if flag_names is None else flag_names
+
+        if lists is None and symbols is not None:
+            # Preserve section headers and symbol flags/labels when legacy callers send symbols[]
+            cleaned_syms: list[str] = []
             seen: set[str] = set()
-            cleaned: list[str] = []
-            for s in raw:
+            for s in symbols:
                 sym = str(s).strip()
                 if sym and sym not in seen:
                     seen.add(sym)
-                    cleaned.append(sym)
-            _watchlist_cache = cleaned
-        return list(_watchlist_cache)
+                    cleaned_syms.append(sym)
+
+            target_list = next(
+                (lst for lst in next_lists if lst["id"] == next_active),
+                next_lists[0],
+            )
+            existing_items = target_list.get("items", [])
+            meta_by_sym = {
+                it["symbol"]: it
+                for it in existing_items
+                if it.get("type") == "symbol"
+            }
+            old_order = [
+                it["symbol"] for it in existing_items if it.get("type") == "symbol"
+            ]
+
+            if cleaned_syms[: len(old_order)] == old_order:
+                # Pure append at end
+                new_items = list(existing_items)
+                for sym in cleaned_syms[len(old_order) :]:
+                    new_items.append({
+                        "type": "symbol",
+                        "symbol": sym,
+                        "flag": None,
+                        "label": "",
+                    })
+            elif set(cleaned_syms).issubset(set(old_order)) and cleaned_syms == [
+                s for s in old_order if s in seen
+            ]:
+                # Pure removal preserving relative order and sections
+                new_items = [
+                    it
+                    for it in existing_items
+                    if it.get("type") == "section" or it.get("symbol") in seen
+                ]
+            else:
+                new_items = [
+                    {
+                        "type": "symbol",
+                        "symbol": sym,
+                        "flag": meta_by_sym.get(sym, {}).get("flag"),
+                        "label": meta_by_sym.get(sym, {}).get("label", ""),
+                    }
+                    for sym in cleaned_syms
+                ]
+            target_list["items"] = new_items
+
+        normalized = _normalize_watchlist_state({
+            "active_id": next_active,
+            "lists": next_lists,
+            "flag_names": next_flag_names,
+        })
+        _watchlist_state_cache = normalized
+        _write_json(WATCHLIST_FILE, normalized)
+        return _clone_watchlist_state(normalized)
+
+
+def get_watchlist() -> list[str]:
+    return get_watchlist_state()["symbols"]
 
 
 def save_watchlist(symbols: list[str]) -> list[str]:
-    global _watchlist_cache
-    with _lock:
-        seen: set[str] = set()
-        cleaned: list[str] = []
-        for s in symbols:
-            sym = str(s).strip()
-            if sym and sym not in seen:
-                seen.add(sym)
-                cleaned.append(sym)
-        _watchlist_cache = cleaned
-        _write_json(WATCHLIST_FILE, {"symbols": cleaned})
-        return list(cleaned)
+    return save_watchlist_state(symbols=symbols)["symbols"]
 
 
 def get_drawings(symbol: str) -> dict[str, Any]:

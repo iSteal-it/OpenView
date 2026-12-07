@@ -162,6 +162,7 @@ class OpenViewMT5Bridge:
         self._initialized = False
         self._selected_symbols: set[str] = set()
         self._symbol_aliases: dict[str, str] = {}
+        self._d1_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._current_server: str = ""
         self._detected_offset_ms: int | None = None
         self._chart_requests_pending = 0
@@ -273,6 +274,7 @@ class OpenViewMT5Bridge:
             self._initialized = False
         self._selected_symbols.clear()
         self._symbol_aliases.clear()
+        self._d1_cache.clear()
         self._reset_server_clock()
 
     def _resolve_target_terminal_sync(self, *, reset_if_missing: bool = False) -> tuple[dict[str, Any] | None, str]:
@@ -994,6 +996,35 @@ class OpenViewMT5Bridge:
             "bars": bars,
         }
 
+    def _get_daily_fallback_sync(self, actual_symbol: str) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        cached = self._d1_cache.get(actual_symbol)
+        if cached is not None and (now_mono - cached[0]) < 2.0:
+            return cached[1]
+
+        out: dict[str, Any] = {}
+        try:
+            rates = mt5.copy_rates_from_pos(actual_symbol, mt5.TIMEFRAME_D1, 0, 2)
+            if rates is not None and len(rates) > 0:
+                names = set(getattr(rates.dtype, "names", ()) or ())
+                cur = rates[-1]
+                out["open"] = float(cur["open"]) if "open" in names else 0.0
+                out["high"] = float(cur["high"]) if "high" in names else 0.0
+                out["low"] = float(cur["low"]) if "low" in names else 0.0
+                out["close"] = float(cur["close"]) if "close" in names else 0.0
+                out["spread"] = int(cur["spread"]) if "spread" in names else 0
+                real_vol = float(cur["real_volume"]) if "real_volume" in names else 0.0
+                tick_vol = int(cur["tick_volume"]) if "tick_volume" in names else 0
+                out["volume"] = real_vol if real_vol > 0 else float(tick_vol)
+                out["time_ms"] = int(cur["time"]) * 1000 if "time" in names and cur["time"] else 0
+                if len(rates) >= 2 and "close" in names:
+                    out["prev_close"] = float(rates[-2]["close"])
+        except Exception:
+            out = {}
+
+        self._d1_cache[actual_symbol] = (now_mono, out)
+        return out
+
     def poll_active_snapshot_sync(
         self,
         chart_targets: set[tuple[str, str]],
@@ -1060,24 +1091,157 @@ class OpenViewMT5Bridge:
                 else:
                     price = float(info.bid or info.last or 0.0)
 
+                digits = int(info.digits)
+                point = float(getattr(info, "point", 0.0) or 0.0)
+                chart_mode = int(getattr(info, "chart_mode", 0) or 0)
+                bid = float(
+                    tick.bid
+                    if tick is not None and tick.bid > 0
+                    else (getattr(info, "bid", 0.0) or 0.0)
+                )
+                ask = float(
+                    tick.ask
+                    if tick is not None and tick.ask > 0
+                    else (getattr(info, "ask", 0.0) or 0.0)
+                )
+                last_tick = float(
+                    tick.last
+                    if tick is not None and tick.last > 0
+                    else (getattr(info, "last", 0.0) or 0.0)
+                )
+                if chart_mode == 1 and last_tick > 0:
+                    price = last_tick
+                elif bid > 0:
+                    price = bid
+                elif last_tick > 0:
+                    price = last_tick
+                else:
+                    price = 0.0
+
+                spread_val = int(getattr(info, "spread", 0) or 0)
+                if spread_val <= 0 and bid > 0 and ask >= bid and point > 0:
+                    spread_val = int(round((ask - bid) / point))
+
+                high_val = float(
+                    getattr(info, "bidhigh", 0.0)
+                    or getattr(info, "lasthigh", 0.0)
+                    or getattr(info, "askhigh", 0.0)
+                    or 0.0
+                )
+                low_val = float(
+                    getattr(info, "bidlow", 0.0)
+                    or getattr(info, "lastlow", 0.0)
+                    or getattr(info, "asklow", 0.0)
+                    or 0.0
+                )
+                open_val = float(getattr(info, "session_open", 0.0) or 0.0)
                 session_close = float(getattr(info, "session_close", 0.0) or 0.0)
+
+                vol_real = float(getattr(tick, "volume_real", 0.0) or 0.0) if tick is not None else 0.0
+                vol_tick = int(getattr(tick, "volume", 0) or 0) if tick is not None else 0
+                sess_vol = float(
+                    getattr(info, "session_volume", 0.0) or getattr(info, "volume", 0.0) or 0.0
+                )
+                volume_val = vol_real if vol_real > 0 else (vol_tick if vol_tick > 0 else sess_vol)
+
+                if (
+                    price <= 0
+                    or high_val <= 0
+                    or low_val <= 0
+                    or open_val <= 0
+                    or session_close <= 0
+                    or volume_val <= 0
+                ):
+                    d1_fb = self._get_daily_fallback_sync(actual_symbol)
+                    if price <= 0 and float(d1_fb.get("close", 0.0) or 0.0) > 0:
+                        price = float(d1_fb["close"])
+                    if spread_val <= 0 and int(d1_fb.get("spread", 0) or 0) > 0:
+                        spread_val = int(d1_fb["spread"])
+                    if high_val <= 0 and float(d1_fb.get("high", 0.0) or 0.0) > 0:
+                        high_val = float(d1_fb["high"])
+                    if low_val <= 0 and float(d1_fb.get("low", 0.0) or 0.0) > 0:
+                        low_val = float(d1_fb["low"])
+                    if open_val <= 0 and float(d1_fb.get("open", 0.0) or 0.0) > 0:
+                        open_val = float(d1_fb["open"])
+                    if session_close <= 0 and float(d1_fb.get("prev_close", 0.0) or 0.0) > 0:
+                        session_close = float(d1_fb["prev_close"])
+                    if volume_val <= 0 and float(d1_fb.get("volume", 0.0) or 0.0) > 0:
+                        volume_val = float(d1_fb["volume"])
+                    if tick_ms <= 0 and int(d1_fb.get("time_ms", 0) or 0) > 0:
+                        tick_ms = int(d1_fb["time_ms"])
+
+                if price > 0:
+                    if high_val > 0 and price > high_val:
+                        high_val = price
+                    if low_val > 0 and price < low_val:
+                        low_val = price
+
+                if bid <= 0 and price > 0:
+                    bid = price
+                if ask <= 0 and price > 0 and point > 0:
+                    ask = round(price + max(spread_val, 0) * point, digits)
+
                 if price > 0 and session_close > 0:
+                    change_val = round(price - session_close, digits)
                     change_pct = ((price - session_close) / session_close) * 100.0
                 else:
                     change_pct = float(getattr(info, "price_change", 0.0) or 0.0)
+                    if change_pct != 0.0 and price > 0:
+                        change_val = round(price * (change_pct / 100.0), digits)
+                    elif price > 0 and open_val > 0:
+                        change_val = round(price - open_val, digits)
+                        change_pct = ((price - open_val) / open_val) * 100.0
+                    else:
+                        change_val = 0.0
+
+                info_time_ms = int(getattr(info, "time", 0) or 0) * 1000
+                raw_tick_ms = (
+                    tick_ms
+                    if tick_ms > 0
+                    else (
+                        int(tick.time) * 1000
+                        if tick is not None and tick.time
+                        else info_time_ms
+                    )
+                )
+                time_utc_ms = self._server_ms_to_utc_ms(raw_tick_ms) if raw_tick_ms > 0 else None
 
                 watchlist_items.append({
                     "symbol": sym,
                     "resolved_symbol": actual_symbol,
-                    "price": price,
+                    "price": price if price > 0 else None,
+                    "bid": bid if bid > 0 else None,
+                    "ask": ask if ask > 0 else None,
+                    "spread": spread_val,
+                    "high": high_val if high_val > 0 else None,
+                    "low": low_val if low_val > 0 else None,
+                    "open": open_val if open_val > 0 else None,
+                    "prev_close": session_close if session_close > 0 else None,
+                    "change": change_val,
                     "change_pct": round(change_pct, 2),
-                    "digits": int(info.digits),
+                    "volume": volume_val if volume_val > 0 else None,
+                    "time_ms": time_utc_ms,
+                    "swap_long": round(float(getattr(info, "swap_long", 0.0) or 0.0), 4),
+                    "swap_short": round(float(getattr(info, "swap_short", 0.0) or 0.0), 4),
+                    "digits": digits,
                 })
             except OpenViewMT5Error:
                 watchlist_items.append({
                     "symbol": sym,
                     "price": None,
+                    "bid": None,
+                    "ask": None,
+                    "spread": None,
+                    "high": None,
+                    "low": None,
+                    "open": None,
+                    "prev_close": None,
+                    "change": None,
                     "change_pct": None,
+                    "volume": None,
+                    "time_ms": None,
+                    "swap_long": None,
+                    "swap_short": None,
                     "digits": 5,
                 })
 

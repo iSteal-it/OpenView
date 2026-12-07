@@ -682,14 +682,40 @@
 
         <!-- Collapsible Right Watchlist Panel -->
         <aside id="watchlist-panel" class="watchlist-panel">
+          <div id="wl-resizer" class="wl-resizer" title="Drag to resize · Double-click to reset width" aria-hidden="true"></div>
           <div class="wl-header">
             <span class="wl-title">Watchlist</span>
             <div class="wl-header-actions">
-              <button id="wl-add-btn" class="wl-icon-btn" title="Add Symbol to Watchlist">+</button>
-              <button id="wl-close-btn" class="ai-hdr-btn" title="Close Watchlist">×</button>
+              <button id="wl-add-btn" type="button" class="wl-icon-btn" title="Add Symbol to Watchlist">+</button>
+              <button id="wl-add-section-btn" type="button" class="wl-icon-btn" title="Add Section">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round">
+                  <path d="M2.5 4.2h11"></path>
+                  <path d="M2.5 8.2h5.2"></path>
+                  <path d="M2.5 12.2h5.2"></path>
+                  <path d="M11.6 7.8v5M9.1 10.3h5"></path>
+                </svg>
+              </button>
+              <button
+                id="wl-cols-btn"
+                type="button"
+                class="wl-icon-btn"
+                title="Customize MT5 Watchlist Columns"
+                aria-haspopup="menu"
+                aria-expanded="false"
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                  <circle cx="3.2" cy="8" r="1.25"></circle>
+                  <circle cx="8" cy="8" r="1.25"></circle>
+                  <circle cx="12.8" cy="8" r="1.25"></circle>
+                </svg>
+              </button>
             </div>
           </div>
           <div id="wl-add-box" class="wl-add-box hidden">
+            <div id="wl-add-target-row" class="wl-add-target-row hidden">
+              <span id="wl-add-target-text" class="wl-add-target-text"></span>
+              <button id="wl-add-target-clear" type="button" class="wl-add-target-clear" title="Add to end of list">×</button>
+            </div>
             <input
               id="wl-search-input"
               type="text"
@@ -698,12 +724,14 @@
             />
             <div id="wl-search-results" class="wl-search-results"></div>
           </div>
-          <div class="wl-cols">
-            <span>Symbol</span>
-            <span class="num">Last</span>
-            <span class="num">Chg %</span>
+          <div id="wl-scroll-wrap" class="wl-scroll-wrap">
+            <div id="wl-cols" class="wl-cols">
+              <span>Symbol</span>
+              <span class="num">Last</span>
+              <span class="num">Chg %</span>
+            </div>
+            <div id="wl-list" class="wl-list"></div>
           </div>
-          <div id="wl-list" class="wl-list"></div>
         </aside>
 
         <!-- Collapsible News & Analysis Panel -->
@@ -1163,6 +1191,11 @@
         </div>
       </div>
     </div>
+
+    <!-- Watchlist Floating Popovers (fixed outside panel so overflow never clips) -->
+    <div id="wl-columns-menu" class="wl-popover-menu wl-columns-menu hidden" role="menu" aria-label="Customize Watchlist Columns"></div>
+    <div id="wl-flag-popover" class="wl-popover-menu wl-flag-popover hidden" role="dialog" aria-label="Symbol Flag and Label"></div>
+    <div id="wl-context-menu" class="wl-popover-menu wl-context-menu hidden" role="menu" aria-label="Watchlist Actions"></div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

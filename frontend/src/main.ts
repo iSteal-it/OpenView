@@ -27,6 +27,7 @@ import {
 } from './replayTradeOverlay';
 import { createReplayTradingController, type ReplayTradingController } from './replayTradePanel';
 import { initUpdateManager, type UpdateManagerHandle } from './updateManager';
+import { initWatchlistPanel, type WatchlistPanelHandle } from './watchlistPanel';
 import {
   buildNativeCatalogEntry,
   INDICATOR_CATEGORIES,
@@ -180,12 +181,6 @@ const el = {
 
   // Watchlist & Right Dock Rail
   watchlistPanel: byId<HTMLElement>('watchlist-panel'),
-  wlCloseBtn: byId<HTMLButtonElement>('wl-close-btn'),
-  wlAddBtn: byId<HTMLButtonElement>('wl-add-btn'),
-  wlAddBox: byId<HTMLDivElement>('wl-add-box'),
-  wlSearchInput: byId<HTMLInputElement>('wl-search-input'),
-  wlSearchResults: byId<HTMLDivElement>('wl-search-results'),
-  wlList: byId<HTMLDivElement>('wl-list'),
   railWatchlistBtn: byId<HTMLButtonElement>('rail-watchlist-btn'),
   railNewsBtn: byId<HTMLButtonElement>('rail-news-btn'),
   railGeminiBtn: byId<HTMLButtonElement>('rail-gemini-btn'),
@@ -625,6 +620,7 @@ async function bootstrap() {
       };
       liveBridge.clearAllCaches();
       watchlistTickMap.clear();
+      watchlistPanel?.clearTicks();
       applyStatus(res.status);
       renderTerminalMenu();
       closeTerminalMenu();
@@ -788,6 +784,7 @@ async function bootstrap() {
   // ---------------- Watchlist State ----------------
   let watchlistSymbols: string[] = [];
   const watchlistTickMap = new Map<string, WatchlistTick>();
+  let watchlistPanel: WatchlistPanelHandle | null = null;
 
   // ---------------- Market / Symbol / Timeframe ----------------
   function resolveChartSymbol(sym: string): string {
@@ -801,7 +798,7 @@ async function bootstrap() {
       btn.classList.toggle('active', btn.dataset.tf === activeTf);
     }
     updateDocumentTitle();
-    renderWatchlist();
+    watchlistPanel?.setActiveSymbol(activeSymbol);
     ohlcStatusline?.refreshMarket();
     newsPanel?.setSymbol(activeSymbol);
     replayTrading?.syncUI();
@@ -1401,64 +1398,41 @@ async function bootstrap() {
   el.navResetViewBtn.addEventListener('click', resetChartView);
 
   // ---------------- Watchlist Panel (1-Hz Batched) ----------------
-  function formatPrice(price: number | null, digits: number): string {
-    if (price === null || !Number.isFinite(price)) return '--';
-    return price.toFixed(Math.min(Math.max(digits, 0), 8));
-  }
-
-  function renderWatchlist() {
-    el.wlList.innerHTML = '';
-    for (const sym of watchlistSymbols) {
-      const tick = watchlistTickMap.get(sym);
-      const row = document.createElement('div');
-      row.className = `wl-row${sym === activeSymbol ? ' active' : ''}`;
-
-      const symEl = document.createElement('span');
-      symEl.className = 'wl-sym';
-      symEl.textContent = sym;
-
-      const priceEl = document.createElement('span');
-      priceEl.className = 'wl-price';
-      priceEl.textContent = tick ? formatPrice(tick.price, tick.digits) : '--';
-
-      const chgEl = document.createElement('span');
-      const chg = tick?.change_pct ?? null;
-      chgEl.className = `wl-chg ${chg === null ? 'flat' : chg > 0 ? 'pos' : chg < 0 ? 'neg' : 'flat'}`;
-      chgEl.textContent =
-        chg === null ? '--' : `${chg > 0 ? '+' : ''}${chg.toFixed(2)}%`;
-
-      const removeBtn = document.createElement('button');
-      removeBtn.className = 'wl-remove';
-      removeBtn.title = `Remove ${sym}`;
-      removeBtn.textContent = '×';
-      removeBtn.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        watchlistSymbols = watchlistSymbols.filter((s) => s !== sym);
-        renderWatchlist();
-        await api.saveWatchlist(watchlistSymbols);
-      });
-
-      row.addEventListener('click', () => {
-        void switchMarket(sym, activeTf);
-      });
-
-      row.append(symEl, priceEl, chgEl, removeBtn);
-      el.wlList.appendChild(row);
-    }
-  }
+  watchlistPanel = initWatchlistPanel({
+    getActiveSymbol: () => activeSymbol,
+    formatTime: (ms: number) => {
+      const tz = resolveDisplayTimezone(activeTimezoneChoice);
+      try {
+        return new Intl.DateTimeFormat('en-GB', {
+          timeZone: tz,
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hourCycle: 'h23',
+        }).format(new Date(ms));
+      } catch {
+        const d = new Date(ms);
+        return Number.isNaN(d.getTime()) ? '--' : d.toISOString().slice(11, 19);
+      }
+    },
+    onSelectSymbol: async (sym) => {
+      await switchMarket(sym, activeTf);
+    },
+    onResize: () => requestAnimationFrame(() => chart.resize()),
+    onSymbolsChange: (syms) => {
+      watchlistSymbols = syms;
+    },
+  });
 
   liveBridge.onWatchlist((items) => {
     for (const item of items) {
       watchlistTickMap.set(item.symbol, item);
     }
-    renderWatchlist();
+    watchlistPanel?.onTicks(items);
     liveTrading?.onWatchlistUpdate(items);
   });
 
-  api.getWatchlist().then((res) => {
-    watchlistSymbols = res.symbols;
-    renderWatchlist();
-  });
+  void watchlistPanel.loadFromServer();
 
   let activeRightPanel: RightPanelKind | null = (() => {
     try {
@@ -1475,6 +1449,9 @@ async function bootstrap() {
     activeRightPanel = next;
     watchlistOpen = next === 'watchlist';
     el.watchlistPanel.classList.toggle('hidden', next !== 'watchlist');
+    if (next !== 'watchlist') {
+      watchlistPanel?.closePopovers();
+    }
     newsPanel?.setOpen(next === 'news', persist);
     aiHandle?.setOpen(next === 'gemini', persist);
 
@@ -1510,54 +1487,6 @@ async function bootstrap() {
   });
   el.railGeminiBtn.addEventListener('click', () => {
     setRightPanel(activeRightPanel === 'gemini' ? null : 'gemini', true);
-  });
-  el.wlCloseBtn.addEventListener('click', () => setRightPanel(null, true));
-
-  el.wlAddBtn.addEventListener('click', () => {
-    const hidden = el.wlAddBox.classList.toggle('hidden');
-    if (!hidden) {
-      el.wlSearchInput.value = '';
-      el.wlSearchResults.innerHTML = '';
-      el.wlSearchInput.focus();
-    }
-  });
-
-  let wlSearchTimer: number | null = null;
-  el.wlSearchInput.addEventListener('input', () => {
-    if (wlSearchTimer !== null) clearTimeout(wlSearchTimer);
-    const q = el.wlSearchInput.value.trim();
-    wlSearchTimer = window.setTimeout(async () => {
-      if (!q) {
-        el.wlSearchResults.innerHTML = '';
-        return;
-      }
-      try {
-        const res = await api.getSymbols(q);
-        el.wlSearchResults.innerHTML = '';
-        for (const s of res.symbols.slice(0, 12)) {
-          const item = document.createElement('div');
-          item.className = 'wl-search-item';
-          const nameSpan = document.createElement('span');
-          nameSpan.textContent = s.name;
-          const addSpan = document.createElement('span');
-          addSpan.style.cssText = 'color:var(--text-secondary);font-size:11px;';
-          addSpan.textContent = '+ Add';
-          item.append(nameSpan, addSpan);
-          item.addEventListener('click', async () => {
-            await api.selectSymbol(s.name).catch(() => null);
-            if (!watchlistSymbols.includes(s.name)) {
-              watchlistSymbols = [...watchlistSymbols, s.name];
-              await api.saveWatchlist(watchlistSymbols);
-              renderWatchlist();
-            }
-            el.wlAddBox.classList.add('hidden');
-          });
-          el.wlSearchResults.appendChild(item);
-        }
-      } catch {
-        el.wlSearchResults.innerHTML = '';
-      }
-    }, 180);
   });
 
   // ---------------- Symbol Picker Modal ----------------
@@ -2693,6 +2622,7 @@ async function bootstrap() {
     if (e.key === 'Escape') {
       closeChartStyleMenu();
       tzPicker?.close();
+      watchlistPanel?.closePopovers();
       closeSymbolModal();
       closeIndicatorsModal();
       updateManager?.closeModal();
@@ -2816,24 +2746,35 @@ async function bootstrap() {
     getActiveMarket: () => ({ symbol: activeSymbol, timeframe: activeTf }),
     getTimezone: () => activeTimezoneChoice,
     getMt5Status: () => latestMt5Status,
-    getWatchlist: () => [...watchlistSymbols],
-    addWatchlistSymbol: async (symbol: string) => {
+    getWatchlist: () => watchlistPanel?.getSymbols() ?? [...watchlistSymbols],
+    getWatchlistStructure: () => watchlistPanel?.getStructuredSummary() ?? {
+      active_list_name: 'Watchlist',
+      lists: [],
+      items: watchlistSymbols.map((symbol) => ({ type: 'symbol', symbol })),
+      symbols: [...watchlistSymbols],
+    },
+    addWatchlistSymbol: async (symbol: string, opts) => {
       const clean = stripProviderPrefix(symbol);
       if (!clean) return false;
-      await api.selectSymbol(clean).catch(() => null);
-      if (!watchlistSymbols.includes(clean)) {
-        watchlistSymbols = [...watchlistSymbols, clean];
-        await api.saveWatchlist(watchlistSymbols);
-        renderWatchlist();
+      if (watchlistPanel) {
+        return watchlistPanel.addSymbol(clean, opts);
       }
-      return true;
+      return false;
     },
     removeWatchlistSymbol: async (symbol: string) => {
       const clean = stripProviderPrefix(symbol);
-      watchlistSymbols = watchlistSymbols.filter((s) => s !== clean);
-      renderWatchlist();
-      await api.saveWatchlist(watchlistSymbols);
+      if (watchlistPanel) {
+        await watchlistPanel.removeSymbol(clean);
+      }
     },
+    addWatchlistSection: async (title, opts) =>
+      watchlistPanel ? watchlistPanel.addSection(title, opts) : false,
+    setWatchlistFlag: async (symbol, flag) =>
+      watchlistPanel ? watchlistPanel.setSymbolFlag(stripProviderPrefix(symbol), flag) : false,
+    setWatchlistLabel: async (symbol, label) =>
+      watchlistPanel ? watchlistPanel.setSymbolLabel(stripProviderPrefix(symbol), label) : false,
+    moveWatchlistSymbol: async (symbol, opts) =>
+      watchlistPanel ? watchlistPanel.moveSymbol(stripProviderPrefix(symbol), opts) : false,
     getSavedIndicators: () => savedIndicators,
     getActiveHandles: () => activeHandles,
     applyIndicatorByAI: async ({ id, name, code, visible }) => {

@@ -226,7 +226,10 @@ class PreferencesRequest(BaseModel):
 
 
 class WatchlistRequest(BaseModel):
-    symbols: list[str] = Field(default_factory=list)
+    symbols: list[str] | None = None
+    active_id: str | None = None
+    lists: list[dict[str, Any]] | None = None
+    flag_names: dict[str, str] | None = None
 
 
 class DrawingsRequest(BaseModel):
@@ -440,12 +443,17 @@ async def save_preferences(req: PreferencesRequest):
 
 @app.get("/api/storage/watchlist")
 async def get_watchlist():
-    return {"symbols": storage.get_watchlist()}
+    return storage.get_watchlist_state()
 
 
 @app.post("/api/storage/watchlist")
 async def save_watchlist(req: WatchlistRequest):
-    return {"symbols": storage.save_watchlist(req.symbols)}
+    return storage.save_watchlist_state(
+        active_id=req.active_id,
+        lists=req.lists,
+        flag_names=req.flag_names,
+        symbols=req.symbols,
+    )
 
 
 @app.get("/api/storage/drawings/{symbol:path}")

@@ -538,18 +538,42 @@ FUNCTION_DECLARATIONS: list[types.FunctionDeclaration] = [
     ),
     types.FunctionDeclaration(
         name="manage_watchlist",
-        description="Inspect or modify the user's chart Watchlist (`list`, `add`, `remove`, or `open`).",
+        description=(
+            "Inspect or modify the user's chart Watchlist (`list`, `add`, `remove`, `open`, "
+            "`add_section`, `set_flag`, `set_label`, `move`)."
+        ),
         parameters_json_schema={
             "type": "object",
             "required": ["action"],
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "add", "remove", "open"],
+                    "enum": ["list", "add", "remove", "open", "add_section", "set_flag", "set_label", "move"],
                 },
                 "symbol": {
                     "type": "string",
-                    "description": "Symbol name (required for add, remove, open).",
+                    "description": "Symbol name (required for add, remove, open, set_flag, set_label, move).",
+                },
+                "section": {
+                    "type": "string",
+                    "description": "Optional section title (for add, add_section, or move).",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Section title (for add_section).",
+                },
+                "before_symbol": {
+                    "type": "string",
+                    "description": "Optional symbol name to insert before (for add_section or move).",
+                },
+                "flag": {
+                    "type": "string",
+                    "enum": ["none", "red", "orange", "yellow", "green", "cyan", "blue", "purple"],
+                    "description": "Color flag for set_flag or add.",
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Short custom text label for set_label or add (empty string clears).",
                 },
             },
         },

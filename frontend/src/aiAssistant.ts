@@ -16,6 +16,8 @@ import {
   type Mt5Status,
   type SavedIndicator,
   type SavedSkill,
+  type WatchlistFlagColor,
+  type WatchlistItem,
 } from './api';
 import { flashButtonConfirm, showAppToast } from './buttonFeedback';
 
@@ -27,8 +29,24 @@ export interface AIAssistantDeps {
   getTimezone?: () => string;
   getMt5Status: () => Mt5Status | null;
   getWatchlist: () => string[];
-  addWatchlistSymbol: (symbol: string) => Promise<boolean>;
+  getWatchlistStructure?: () => {
+    active_list_name: string;
+    lists: Array<{ id: string; name: string; count: number }>;
+    items: WatchlistItem[];
+    symbols: string[];
+  };
+  addWatchlistSymbol: (
+    symbol: string,
+    opts?: { section?: string; flag?: WatchlistFlagColor | null; label?: string },
+  ) => Promise<boolean>;
   removeWatchlistSymbol: (symbol: string) => Promise<void>;
+  addWatchlistSection?: (title: string, opts?: { beforeSymbol?: string }) => Promise<boolean>;
+  setWatchlistFlag?: (symbol: string, flag: WatchlistFlagColor | null) => Promise<boolean>;
+  setWatchlistLabel?: (symbol: string, label: string) => Promise<boolean>;
+  moveWatchlistSymbol?: (
+    symbol: string,
+    opts: { section?: string; beforeSymbol?: string },
+  ) => Promise<boolean>;
   getSavedIndicators: () => SavedIndicator[];
   getActiveHandles: () => Map<string, IndicatorHandle>;
   applyIndicatorByAI: (payload: {
@@ -885,12 +903,40 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
         case 'manage_watchlist': {
           const action = String(args.action || 'list');
           const sym = typeof args.symbol === 'string' ? args.symbol.trim() : '';
+          const section = typeof args.section === 'string' ? args.section.trim() : undefined;
+          const beforeSymbol =
+            typeof args.before_symbol === 'string' ? args.before_symbol.trim() : undefined;
+          const rawFlag = typeof args.flag === 'string' ? args.flag.trim().toLowerCase() : undefined;
+          const parsedFlag: WatchlistFlagColor | null | undefined =
+            rawFlag === undefined
+              ? undefined
+              : rawFlag === 'none' || rawFlag === ''
+                ? null
+                : (rawFlag as WatchlistFlagColor);
+          const label = typeof args.label === 'string' ? args.label.trim() : undefined;
+
           if (action === 'list') {
-            return wrapOk({ symbols: deps.getWatchlist() });
+            const structured = deps.getWatchlistStructure?.();
+            return wrapOk(
+              structured ?? { symbols: deps.getWatchlist() },
+            );
+          }
+          if (action === 'add_section') {
+            const title =
+              (typeof args.title === 'string' ? args.title.trim() : '') || section || 'New Section';
+            if (!deps.addWatchlistSection) {
+              return wrapErr('Watchlist sections are not available.');
+            }
+            const added = await deps.addWatchlistSection(title, { beforeSymbol });
+            return wrapOk({ added, ...(deps.getWatchlistStructure?.() ?? { symbols: deps.getWatchlist() }) });
           }
           if (!sym) return wrapErr(`Symbol is required for watchlist action "${action}".`);
           if (action === 'add') {
-            const added = await deps.addWatchlistSymbol(sym);
+            const added = await deps.addWatchlistSymbol(sym, {
+              section,
+              flag: parsedFlag,
+              label,
+            });
             return wrapOk({ added, symbols: deps.getWatchlist() });
           }
           if (action === 'remove') {
@@ -901,6 +947,24 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
             await deps.addWatchlistSymbol(sym);
             await deps.switchMarket(sym, deps.getActiveMarket().timeframe);
             return wrapOk({ opened: sym, timeframe: deps.getActiveMarket().timeframe });
+          }
+          if (action === 'set_flag') {
+            if (!deps.setWatchlistFlag) return wrapErr('Watchlist flags are not available.');
+            const ok = await deps.setWatchlistFlag(sym, parsedFlag ?? null);
+            if (!ok) return wrapErr(`Symbol "${sym}" is not in the active watchlist.`);
+            return wrapOk({ symbol: sym, flag: parsedFlag ?? null });
+          }
+          if (action === 'set_label') {
+            if (!deps.setWatchlistLabel) return wrapErr('Watchlist labels are not available.');
+            const ok = await deps.setWatchlistLabel(sym, label ?? '');
+            if (!ok) return wrapErr(`Symbol "${sym}" is not in the active watchlist.`);
+            return wrapOk({ symbol: sym, label: label ?? '' });
+          }
+          if (action === 'move') {
+            if (!deps.moveWatchlistSymbol) return wrapErr('Watchlist move is not available.');
+            const ok = await deps.moveWatchlistSymbol(sym, { section, beforeSymbol });
+            if (!ok) return wrapErr(`Could not move "${sym}" (check symbol and target section).`);
+            return wrapOk({ moved: sym, ...(deps.getWatchlistStructure?.() ?? { symbols: deps.getWatchlist() }) });
           }
           return wrapErr(`Unsupported watchlist action "${action}".`);
         }

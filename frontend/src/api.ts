@@ -104,8 +104,58 @@ export interface BarsResponse {
 export interface WatchlistTick {
   symbol: string;
   price: number | null;
+  bid?: number | null;
+  ask?: number | null;
+  spread?: number | null;
+  high?: number | null;
+  low?: number | null;
+  open?: number | null;
+  prev_close?: number | null;
+  change?: number | null;
   change_pct: number | null;
+  volume?: number | null;
+  time_ms?: number | null;
+  swap_long?: number | null;
+  swap_short?: number | null;
   digits: number;
+}
+
+export type WatchlistFlagColor =
+  | 'red'
+  | 'orange'
+  | 'yellow'
+  | 'green'
+  | 'cyan'
+  | 'blue'
+  | 'purple';
+
+export interface WatchlistSymbolItem {
+  type: 'symbol';
+  symbol: string;
+  flag?: WatchlistFlagColor | null;
+  label?: string;
+}
+
+export interface WatchlistSectionItem {
+  type: 'section';
+  id: string;
+  title: string;
+  collapsed?: boolean;
+}
+
+export type WatchlistItem = WatchlistSymbolItem | WatchlistSectionItem;
+
+export interface WatchlistList {
+  id: string;
+  name: string;
+  items: WatchlistItem[];
+}
+
+export interface WatchlistStateResponse {
+  symbols: string[];
+  active_id: string;
+  lists: WatchlistList[];
+  flag_names?: Record<string, string>;
 }
 
 export interface SavedIndicator {
@@ -467,12 +517,17 @@ export const api = {
       keepalive,
     }),
 
-  getWatchlist: () => jsonFetch<{ symbols: string[] }>('/api/storage/watchlist'),
+  getWatchlist: () => jsonFetch<WatchlistStateResponse>('/api/storage/watchlist'),
 
-  saveWatchlist: (symbols: string[]) =>
-    jsonFetch<{ symbols: string[] }>('/api/storage/watchlist', {
+  saveWatchlist: (payload: {
+    active_id?: string;
+    lists?: WatchlistList[];
+    flag_names?: Record<string, string>;
+    symbols?: string[];
+  }) =>
+    jsonFetch<WatchlistStateResponse>('/api/storage/watchlist', {
       method: 'POST',
-      body: JSON.stringify({ symbols }),
+      body: JSON.stringify(payload),
     }),
 
   getDrawings: (symbol: string) =>
