@@ -865,7 +865,7 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
 
   return {
     setSymbol: (symbol: string) => {
-      const clean = symbol.replace(/^openview:/i, '').trim();
+      const clean = symbol.replace(/^rawcharting:/i, '').trim();
       if (!clean || clean === currentSymbol) return;
       currentSymbol = clean;
       if (pairOnly) {

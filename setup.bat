@@ -5,12 +5,12 @@ cd /d "%~dp0"
 set "PATH=C:\Program Files\nodejs;%PATH%"
 
 echo ============================================
-echo   OpenView Setup (Windows 64-bit)
+echo   RawCharting Setup (Windows 64-bit)
 echo ============================================
 echo.
 
 if /i "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 (
-    echo [ERROR] 64-bit Windows is required for OpenView and MetaTrader 5.
+    echo [ERROR] 64-bit Windows is required for RawCharting and MetaTrader 5.
     if /i not "%~1"=="--no-pause" pause
     exit /b 1
 )
@@ -31,7 +31,7 @@ if exist "backend\.venv\Scripts\python.exe" (
 echo [0/4] 64-bit Python 3.10+ not found on this PC.
 echo [0/4] Downloading official Python 3.13.3 (64-bit, ~27 MB) from python.org...
 set "PY_URL=https://www.python.org/ftp/python/3.13.3/python-3.13.3-amd64.exe"
-set "PY_INSTALLER=%TEMP%\openview-python-3.13.3-amd64.exe"
+set "PY_INSTALLER=%TEMP%\rawcharting-python-3.13.3-amd64.exe"
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference = 'Stop'; " ^
@@ -132,11 +132,11 @@ if not exist "config.json" (
 
 echo.
 echo ============================================
-echo   OpenView Setup Complete!
+echo   RawCharting Setup Complete!
 echo ============================================
 echo   1. Open MetaTrader 5 and log into your account.
-echo   2. Double-click Launch_Chart.bat to start OpenView.
-echo   3. Double-click stopchart.bat anytime to stop OpenView.
+echo   2. Double-click Launch_Chart.bat to start RawCharting.
+echo   3. Double-click stopchart.bat anytime to stop RawCharting.
 echo.
 if /i not "%~1"=="--no-pause" pause
 endlocal

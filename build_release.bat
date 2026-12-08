@@ -41,7 +41,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ver = (Get-Content 'version.json' -Raw | ConvertFrom-Json).version; " ^
   "$relDir = Join-Path (Get-Location) 'release'; " ^
   "$stage = Join-Path $relDir 'stage'; " ^
-  "$zipPath = Join-Path $relDir ('OpenView-v' + $ver + '-win64.zip'); " ^
+  "$zipPath = Join-Path $relDir ('RawCharting-v' + $ver + '-win64.zip'); " ^
   "if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }; " ^
   "if (Test-Path $zipPath) { Remove-Item $zipPath -Force }; " ^
   "New-Item -ItemType Directory -Path $stage | Out-Null; " ^

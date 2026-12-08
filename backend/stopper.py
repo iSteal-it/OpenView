@@ -76,9 +76,9 @@ def main() -> int:
             continue
 
     if stopped_any:
-        print("OpenView stopped cleanly.")
+        print("RawCharting stopped cleanly.")
     else:
-        print("OpenView is not currently running.")
+        print("RawCharting is not currently running.")
     return 0
 
 

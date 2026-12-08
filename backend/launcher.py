@@ -132,15 +132,15 @@ def apply_update_and_sync_deps(python_exe: str, npm_cmd: str | None, env: dict[s
     try:
         result = apply_pending_update(ROOT)
     except Exception as exc:
-        print(f"[OpenView] Warning: could not apply pending update: {exc}")
+        print(f"[RawCharting] Warning: could not apply pending update: {exc}")
         return
 
     if not result:
         return
 
-    print(f"[OpenView] Updated to v{result['updated_to']}!")
+    print(f"[RawCharting] Updated to v{result['updated_to']}!")
     if result.get("requirements_changed"):
-        print("[OpenView] Installing updated Python dependencies...")
+        print("[RawCharting] Installing updated Python dependencies...")
         subprocess.run(
             [python_exe, "-m", "pip", "install", "-r", str(BACKEND_DIR / "requirements.txt")],
             cwd=str(ROOT),
@@ -150,9 +150,9 @@ def apply_update_and_sync_deps(python_exe: str, npm_cmd: str | None, env: dict[s
 
     if not result.get("has_prebuilt_dist") and npm_cmd and (FRONTEND_DIR / "node_modules").is_dir():
         if result.get("package_lock_changed"):
-            print("[OpenView] Installing updated frontend packages...")
+            print("[RawCharting] Installing updated frontend packages...")
             subprocess.run([npm_cmd, "install"], cwd=str(FRONTEND_DIR), env=env, check=False)
-        print("[OpenView] Rebuilding frontend bundle...")
+        print("[RawCharting] Rebuilding frontend bundle...")
         subprocess.run([npm_cmd, "run", "build"], cwd=str(FRONTEND_DIR), env=env, check=False)
 
     record_dependency_hashes(ROOT)
@@ -190,7 +190,7 @@ def main() -> int:
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, lambda *_: sys.exit(0))
 
-    open_browser_on_start = env.get("OPENVIEW_NO_BROWSER") != "1"
+    open_browser_on_start = env.get("RAWCHARTING_NO_BROWSER") != "1"
 
     while True:
         RESTART_FLAG_FILE.unlink(missing_ok=True)
@@ -203,7 +203,7 @@ def main() -> int:
 
         has_dist = (FRONTEND_DIR / "dist" / "index.html").is_file()
         has_vite_dev = bool(npm_cmd and (FRONTEND_DIR / "node_modules").is_dir())
-        use_vite = has_vite_dev and (env.get("OPENVIEW_STATIC") != "1")
+        use_vite = has_vite_dev and (env.get("RAWCHARTING_STATIC") != "1")
 
         if not use_vite and not has_dist:
             print("ERROR: Frontend is not built and Node.js dependencies are missing.")
@@ -240,7 +240,7 @@ def main() -> int:
 
         restart_requested = False
         try:
-            print(f"Starting OpenView MT5 backend on http://{host}:{backend_port} ...")
+            print(f"Starting RawCharting MT5 backend on http://{host}:{backend_port} ...")
             backend_proc = subprocess.Popen(
                 [
                     python_exe,
@@ -291,15 +291,15 @@ def main() -> int:
                     input("Press ENTER to close...")
                 return 1
 
-            print(f"\nOpenView is ready: {app_url}")
+            print(f"\nRawCharting is ready: {app_url}")
             if open_browser_on_start:
                 webbrowser.open(app_url)
                 open_browser_on_start = False
-            print("Press ENTER (or close this window) to stop OpenView cleanly.\n")
+            print("Press ENTER (or close this window) to stop RawCharting cleanly.\n")
 
             restart_requested = wait_for_exit_or_restart(backend_proc, frontend_proc)
         finally:
-            print("Stopping OpenView servers..." if not restart_requested else "\nApplying update & restarting OpenView...")
+            print("Stopping RawCharting servers..." if not restart_requested else "\nApplying update & restarting RawCharting...")
             cleanup()
 
         if restart_requested:

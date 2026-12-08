@@ -18,11 +18,11 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
-from mt5_bridge import OpenViewMT5Bridge, OpenViewMT5Error
+from mt5_bridge import RawChartingMT5Bridge, RawChartingMT5Error
 import news_service
 import storage
 
-logger = logging.getLogger("openview.ai_agent")
+logger = logging.getLogger("rawcharting.ai_agent")
 if not logger.handlers:
     _log_handler = logging.StreamHandler()
     _log_handler.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s %(name)s: %(message)s"))
@@ -1117,7 +1117,7 @@ class AISession:
 class GeminiChartAgent:
     """Manages Gemini multi-turn sessions, ThinkingConfig, Skills, and backend/frontend tool execution."""
 
-    def __init__(self, bridge: OpenViewMT5Bridge) -> None:
+    def __init__(self, bridge: RawChartingMT5Bridge) -> None:
         self._bridge = bridge
         self._sessions: dict[str, AISession] = {}
 
@@ -1182,7 +1182,7 @@ class GeminiChartAgent:
             "3. Visual & Price Accuracy: Use `inspect_timeframe` or `get_candles` (compact `columns` + `rows`: `[time_ms, o, h, l, c]`) "
             "BEFORE drawing sloped trendlines, boxes, or fibs so annotations anchor on exact candle `time_ms` and price levels.\n"
             "4. Truthfulness: Never invent prices, indicator values, or timestamps. Read them with tools.\n"
-            "5. Scope: Never suggest placing trades directly—there is no order execution in OpenView.\n"
+            "5. Scope: Never suggest placing trades directly—there is no order execution in RawCharting.\n"
             "6. Keep responses crisp, structured, and trader-focused."
         )
 
@@ -1374,7 +1374,7 @@ class GeminiChartAgent:
                     "columns": columns,
                     "rows": rows,
                 }, None
-        except OpenViewMT5Error as exc:
+        except RawChartingMT5Error as exc:
             return {"ok": False, "error": exc.message, "code": exc.code}, None
         except Exception as exc:
             return {"ok": False, "error": str(exc)}, None

@@ -142,14 +142,14 @@ def _strip_symbol_suffix(symbol: str) -> str:
     return s
 
 
-class OpenViewMT5Error(RuntimeError):
+class RawChartingMT5Error(RuntimeError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
 
 
-class OpenViewMT5Bridge:
+class RawChartingMT5Bridge:
     """Thread-serialized bridge that dynamically connects to MetaTrader 5 terminals."""
 
     def __init__(self, terminal_path: str | None = None) -> None:
@@ -320,7 +320,7 @@ class OpenViewMT5Bridge:
 
         if ti is None:
             self._force_shutdown()
-            raise OpenViewMT5Error(
+            raise RawChartingMT5Error(
                 "TERMINAL_INFO_UNAVAILABLE",
                 "Failed to read MT5 terminal_info() after attach.",
             )
@@ -328,7 +328,7 @@ class OpenViewMT5Bridge:
         ti_path_norm = os.path.normcase(os.path.abspath(ti.path or ""))
         if self.terminal_dir_norm and ti_path_norm != self.terminal_dir_norm:
             self._force_shutdown()
-            raise OpenViewMT5Error(
+            raise RawChartingMT5Error(
                 "WRONG_TERMINAL",
                 "Connected MT5 terminal did not match the selected MT5 installation. Shutdown immediately.",
             )
@@ -339,7 +339,7 @@ class OpenViewMT5Bridge:
         if ai is None:
             guess = _derive_broker_name(company, terminal_name, None, self.terminal_path)
             self._force_shutdown()
-            raise OpenViewMT5Error(
+            raise RawChartingMT5Error(
                 "ACCOUNT_NOT_LOGGED_IN",
                 f"{guess} MT5 is running, but no logged-in trading account is active.",
             )
@@ -399,7 +399,7 @@ class OpenViewMT5Bridge:
         target, offline_msg = self._resolve_target_terminal_sync(reset_if_missing=reset_if_missing)
         if target is None:
             self._force_shutdown()
-            raise OpenViewMT5Error(
+            raise RawChartingMT5Error(
                 "NOT_RUNNING",
                 offline_msg or "No MetaTrader 5 terminal is running",
             )
@@ -415,7 +415,7 @@ class OpenViewMT5Bridge:
                 err = mt5.last_error()
                 broker_guess = _derive_broker_name(terminal_path=self.terminal_path)
                 self._force_shutdown()
-                raise OpenViewMT5Error(
+                raise RawChartingMT5Error(
                     "INITIALIZE_FAILED",
                     f"Could not attach to {broker_guess} MT5: {err}",
                 )
@@ -560,7 +560,7 @@ class OpenViewMT5Bridge:
             status["mt5_utc_ms"] = mt5_utc_ms
             status["server_offset_ms"] = server_ms - mt5_utc_ms
             return status
-        except OpenViewMT5Error as exc:
+        except RawChartingMT5Error as exc:
             settings = storage.get_terminal_settings()
             default_display = settings.get("default_terminal_display_path") or settings.get("default_terminal_path")
             return {
@@ -590,7 +590,7 @@ class OpenViewMT5Bridge:
         if not self._initialized and running:
             try:
                 self._ensure_connected_sync()
-            except OpenViewMT5Error:
+            except RawChartingMT5Error:
                 pass
 
         settings = storage.get_terminal_settings()
@@ -666,12 +666,12 @@ class OpenViewMT5Bridge:
     def switch_terminal_sync(self, terminal_path: str, *, make_default: bool = False) -> dict[str, Any]:
         raw_path = str(terminal_path or "").strip()
         if not raw_path:
-            raise OpenViewMT5Error("INVALID_TERMINAL", "Terminal path is required.")
+            raise RawChartingMT5Error("INVALID_TERMINAL", "Terminal path is required.")
         norm = os.path.normcase(os.path.abspath(raw_path))
         running = self._scan_running_mt5_terminals()
         match = next((r for r in running if r["norm_path"] == norm), None)
         if match is None:
-            raise OpenViewMT5Error(
+            raise RawChartingMT5Error(
                 "NOT_RUNNING",
                 f"Selected MT5 terminal is not currently running: {raw_path}",
             )
@@ -704,7 +704,7 @@ class OpenViewMT5Bridge:
     def set_default_terminal_sync(self, terminal_path: str) -> dict[str, Any]:
         raw_path = str(terminal_path or "").strip()
         if not raw_path:
-            raise OpenViewMT5Error("INVALID_TERMINAL", "Terminal path is required.")
+            raise RawChartingMT5Error("INVALID_TERMINAL", "Terminal path is required.")
         norm = os.path.normcase(os.path.abspath(raw_path))
         running = self._scan_running_mt5_terminals()
         match = next((r for r in running if r["norm_path"] == norm), None)
@@ -763,21 +763,21 @@ class OpenViewMT5Bridge:
     def _ensure_symbol_selected_sync(self, symbol: str) -> Any:
         info = self._find_broker_symbol_sync(symbol)
         if info is None:
-            raise OpenViewMT5Error(
+            raise RawChartingMT5Error(
                 "SYMBOL_NOT_FOUND",
                 f"Symbol '{symbol}' does not exist in the active MT5 terminal.",
             )
         actual_name = info.name
         if not info.visible or actual_name not in self._selected_symbols:
             if not mt5.symbol_select(actual_name, True):
-                raise OpenViewMT5Error(
+                raise RawChartingMT5Error(
                     "SYMBOL_NOT_FOUND",
                     f"Symbol '{symbol}' ({actual_name}) could not be selected in the active MT5 terminal.",
                 )
             self._selected_symbols.add(actual_name)
             info = mt5.symbol_info(actual_name)
         if info is None:
-            raise OpenViewMT5Error(
+            raise RawChartingMT5Error(
                 "SYMBOL_NOT_FOUND",
                 f"Symbol '{symbol}' does not exist in the active MT5 terminal.",
             )
@@ -913,7 +913,7 @@ class OpenViewMT5Bridge:
                     specs[info.name] = spec
                     if sym != info.name:
                         specs[sym] = spec
-                except OpenViewMT5Error:
+                except RawChartingMT5Error:
                     continue
             return {"account_currency": acct_currency, "specs": specs}
 
@@ -945,14 +945,14 @@ class OpenViewMT5Bridge:
         primary_seq: int | None = None,
     ) -> dict[str, Any]:
         if primary_seq is not None and primary_seq != self._primary_bars_seq:
-            raise OpenViewMT5Error("SUPERSEDED", "Superseded by newer chart request.")
+            raise RawChartingMT5Error("SUPERSEDED", "Superseded by newer chart request.")
         self._ensure_connected_sync()
         if tf not in TIMEFRAME_MAP:
-            raise OpenViewMT5Error("INVALID_TIMEFRAME", f"Unsupported timeframe '{tf}'.")
+            raise RawChartingMT5Error("INVALID_TIMEFRAME", f"Unsupported timeframe '{tf}'.")
         info = self._ensure_symbol_selected_sync(symbol)
         actual_symbol = info.name
         if primary_seq is not None and primary_seq != self._primary_bars_seq:
-            raise OpenViewMT5Error("SUPERSEDED", "Superseded by newer chart request.")
+            raise RawChartingMT5Error("SUPERSEDED", "Superseded by newer chart request.")
         safe_count = max(1, min(int(count), 50000))
         is_intraday = _is_intraday_tf(tf)
 
@@ -973,7 +973,7 @@ class OpenViewMT5Bridge:
             rates = mt5.copy_rates_from_pos(actual_symbol, TIMEFRAME_MAP[tf], 0, safe_count)
             if rates is None:
                 err = mt5.last_error()
-                raise OpenViewMT5Error("RATES_UNAVAILABLE", f"Failed to fetch bars for {actual_symbol} ({tf}): {err}")
+                raise RawChartingMT5Error("RATES_UNAVAILABLE", f"Failed to fetch bars for {actual_symbol} ({tf}): {err}")
 
         bars = [
             {
@@ -1073,7 +1073,7 @@ class OpenViewMT5Bridge:
                         "time": self._server_ms_to_utc_ms(raw_tick_ms) if raw_tick_ms > 0 else None,
                     },
                 }
-            except OpenViewMT5Error:
+            except RawChartingMT5Error:
                 continue
 
         watchlist_items: list[dict[str, Any]] = []
@@ -1225,7 +1225,7 @@ class OpenViewMT5Bridge:
                     "swap_short": round(float(getattr(info, "swap_short", 0.0) or 0.0), 4),
                     "digits": digits,
                 })
-            except OpenViewMT5Error:
+            except RawChartingMT5Error:
                 watchlist_items.append({
                     "symbol": sym,
                     "price": None,

@@ -110,9 +110,9 @@ const FLAG_COLOR_MAP = new Map<WatchlistFlagColor, FlagColorMeta>(
   WATCHLIST_FLAGS.map((f) => [f.id, f]),
 );
 
-const WATCHLIST_WIDTH_STORAGE_KEY = 'openview.watchlist.width.v1';
-const WATCHLIST_STATE_STORAGE_KEY = 'openview.watchlist.state.v1';
-const WATCHLIST_COLS_STORAGE_KEY = 'openview.watchlist.columns.v1';
+const WATCHLIST_WIDTH_STORAGE_KEY = 'rawcharting.watchlist.width.v1';
+const WATCHLIST_STATE_STORAGE_KEY = 'rawcharting.watchlist.state.v1';
+const WATCHLIST_COLS_STORAGE_KEY = 'rawcharting.watchlist.columns.v1';
 const DEFAULT_PANEL_WIDTH = 250;
 const MIN_PANEL_WIDTH = 220;
 const MAX_PANEL_WIDTH = 760;

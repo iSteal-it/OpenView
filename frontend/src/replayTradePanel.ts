@@ -213,7 +213,7 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
   }
 
   function ensureSymbolSpecLoaded(symbol: string) {
-    const raw = symbol.replace(/^openview:/i, '').trim();
+    const raw = symbol.replace(/^rawcharting:/i, '').trim();
     const clean = normalizeBrokerSymbol(raw);
     if (!clean || pendingSpecSymbols.has(clean)) return;
     if (fetchedSpecSymbols.has(clean) && getBrokerSymbolSpec(raw)) return;
@@ -351,8 +351,8 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
     allowSurfaceDrag: true,
     storageKey:
       mode === 'live'
-        ? 'openview.panelPos.liveDemoBar.v1'
-        : 'openview.panelPos.replayBar.v1',
+        ? 'rawcharting.panelPos.liveDemoBar.v1'
+        : 'rawcharting.panelPos.replayBar.v1',
     edgePadding: 8,
     getMinLeft: deps.getMinLeft,
     onMove: () => {
@@ -375,7 +375,7 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
         element: dom.quickTradeEl,
         handle: dom.quickTradeEl.querySelector<HTMLElement>('.rp-drag-handle'),
         allowSurfaceDrag: true,
-        storageKey: 'openview.panelPos.liveQuickTrade.v1',
+        storageKey: 'rawcharting.panelPos.liveQuickTrade.v1',
         edgePadding: 8,
         getMinLeft: deps.getMinLeft,
         onMove: () => deps.onQuickTradeLayoutChange?.(),

@@ -14,8 +14,8 @@ import {
   type ReplayPosition,
 } from './replaySimulator';
 
-export const REPLAY_TRADES_LAYER_ID = 'openview-replay-trades';
-export const LIVE_TRADES_LAYER_ID = 'openview-live-trades';
+export const REPLAY_TRADES_LAYER_ID = 'rawcharting-replay-trades';
+export const LIVE_TRADES_LAYER_ID = 'rawcharting-live-trades';
 
 export interface ReplayTradeOverlayDeps {
   layerId?: string;

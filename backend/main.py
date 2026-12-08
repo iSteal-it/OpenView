@@ -18,12 +18,12 @@ import news_service
 import storage
 from ai_agent import AVAILABLE_MODELS, THINKING_LEVELS, GeminiChartAgent
 from config import ROOT_DIR, ensure_data_dirs, load_config
-from mt5_bridge import OpenViewMT5Bridge, OpenViewMT5Error
+from mt5_bridge import RawChartingMT5Bridge, RawChartingMT5Error
 from updater import RESTART_FLAG_FILE, UpdateManager
 
 cfg = load_config()
 _terminal_path_cfg = str(cfg.get("mt5_terminal_path") or "").strip() or None
-bridge = OpenViewMT5Bridge(terminal_path=_terminal_path_cfg)
+bridge = RawChartingMT5Bridge(terminal_path=_terminal_path_cfg)
 ai_agent = GeminiChartAgent(bridge)
 updater = UpdateManager()
 
@@ -116,7 +116,7 @@ class LiveHub:
                     status_payload = snapshot["status"]
                     chart_updates = snapshot["chart_updates"]
                     watchlist_items = snapshot["watchlist_items"]
-                except OpenViewMT5Error as exc:
+                except RawChartingMT5Error as exc:
                     status_payload = {
                         "connected": False,
                         "status": exc.code.lower(),
@@ -191,7 +191,7 @@ async def lifespan(_app: FastAPI):
     await bridge.run(bridge.shutdown_sync)
 
 
-app = FastAPI(title="OpenView Local Bridge", lifespan=lifespan)
+app = FastAPI(title="RawCharting Local Bridge", lifespan=lifespan)
 
 _backend_port = int(cfg.get("backend_port") or 8765)
 _frontend_port = int(cfg.get("frontend_port") or 5173)
@@ -337,7 +337,7 @@ async def select_terminal(req: TerminalSelectRequest):
     bridge.begin_chart_request()
     try:
         return await bridge.run(bridge.switch_terminal_sync, req.path, make_default=req.make_default)
-    except OpenViewMT5Error as exc:
+    except RawChartingMT5Error as exc:
         code = 400 if exc.code == "INVALID_TERMINAL" else 503
         raise HTTPException(status_code=code, detail={"code": exc.code, "message": exc.message})
     finally:
@@ -348,7 +348,7 @@ async def select_terminal(req: TerminalSelectRequest):
 async def set_default_terminal(req: TerminalDefaultRequest):
     try:
         return await bridge.run(bridge.set_default_terminal_sync, req.path)
-    except OpenViewMT5Error as exc:
+    except RawChartingMT5Error as exc:
         raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message})
 
 
@@ -356,7 +356,7 @@ async def set_default_terminal(req: TerminalDefaultRequest):
 async def get_server_time():
     try:
         return await bridge.run(bridge.get_server_time_sync)
-    except OpenViewMT5Error as exc:
+    except RawChartingMT5Error as exc:
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": exc.message})
 
 
@@ -364,7 +364,7 @@ async def get_server_time():
 async def get_symbols(q: str = Query(default="")):
     try:
         return await bridge.run(bridge.get_symbols_sync, q)
-    except OpenViewMT5Error as exc:
+    except RawChartingMT5Error as exc:
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": exc.message})
 
 
@@ -373,7 +373,7 @@ async def select_symbol(req: SymbolSelectRequest):
     bridge.begin_chart_request()
     try:
         return await bridge.run(bridge.select_symbol_sync, req.symbol)
-    except OpenViewMT5Error as exc:
+    except RawChartingMT5Error as exc:
         status = 404 if exc.code == "SYMBOL_NOT_FOUND" else 503
         raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
     finally:
@@ -384,7 +384,7 @@ async def select_symbol(req: SymbolSelectRequest):
 async def get_symbol_spec(symbol: str = Query(...)):
     try:
         return await bridge.run(bridge.get_symbol_spec_sync, symbol)
-    except OpenViewMT5Error as exc:
+    except RawChartingMT5Error as exc:
         status = 404 if exc.code == "SYMBOL_NOT_FOUND" else 503
         raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
 
@@ -394,7 +394,7 @@ async def get_symbol_specs(symbols: str = Query(default="")):
     req_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols.strip() else None
     try:
         return await bridge.run(bridge.get_all_symbol_specs_sync, req_list)
-    except OpenViewMT5Error as exc:
+    except RawChartingMT5Error as exc:
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": exc.message})
 
 
@@ -412,7 +412,7 @@ async def get_bars(
     bridge.begin_chart_request()
     try:
         return await bridge.run(bridge.get_bars_sync, symbol, tf, count, to_ms, primary_seq)
-    except OpenViewMT5Error as exc:
+    except RawChartingMT5Error as exc:
         if exc.code == "SUPERSEDED":
             raise HTTPException(status_code=499, detail={"code": exc.code, "message": exc.message})
         status = 400 if exc.code == "INVALID_TIMEFRAME" else (404 if exc.code == "SYMBOL_NOT_FOUND" else 503)

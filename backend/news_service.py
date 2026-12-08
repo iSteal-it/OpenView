@@ -20,7 +20,7 @@ import requests
 
 import storage
 
-logger = logging.getLogger("openview.news")
+logger = logging.getLogger("rawcharting.news")
 
 REQUEST_HEADERS = {
     "User-Agent": (
@@ -282,7 +282,7 @@ def _local_tag(tag: str) -> str:
 
 
 def _normalize_symbol(symbol: str) -> str:
-    raw = re.sub(r"^openview:", "", (symbol or "").strip(), flags=re.IGNORECASE)
+    raw = re.sub(r"^rawcharting:", "", (symbol or "").strip(), flags=re.IGNORECASE)
     base = re.sub(r"\.(?:raw|pro|std|ecn|var|fix|zero|mini|micro|cent|[A-Za-z0-9]+)$", "", raw, flags=re.IGNORECASE)
     base = re.sub(r"(?:_i|[#+])$", "", base, flags=re.IGNORECASE)
     if len(base) >= 7 and base[-1] in ("m", "c") and base[:-1].isupper():

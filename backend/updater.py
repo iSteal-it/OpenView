@@ -25,7 +25,7 @@ from config import (
     load_version_info,
 )
 
-logger = logging.getLogger("openview.updater")
+logger = logging.getLogger("rawcharting.updater")
 
 DOWNLOAD_ZIP_PATH = UPDATES_DIR / "download.zip"
 STAGING_DIR = UPDATES_DIR / "staging"
@@ -38,7 +38,7 @@ PKG_LOCK_HASH_FILE = UPDATES_DIR / ".pkg_lock_sha256"
 MAX_UPDATE_ZIP_BYTES = 250 * 1024 * 1024
 GITHUB_API_HEADERS = {
     "Accept": "application/vnd.github+json",
-    "User-Agent": "OpenView-Updater/1.0",
+    "User-Agent": "RawCharting-Updater/1.0",
 }
 ALLOWED_DOWNLOAD_HOSTS = {
     "github.com",
@@ -57,12 +57,12 @@ PROTECTED_TOP_NAMES = {
 }
 _PLACEHOLDER_REPOS = {
     "",
-    "owner/openview",
+    "owner/rawcharting",
     "owner/repo",
-    "username/openview",
-    "your-username/openview",
-    "your_username/openview",
-    "example/openview",
+    "username/rawcharting",
+    "your-username/rawcharting",
+    "your_username/rawcharting",
+    "example/rawcharting",
 }
 
 
@@ -90,7 +90,7 @@ def resolve_github_repo() -> str:
     cfg = load_config()
     ver = load_version_info()
     raw = (
-        os.environ.get("OPENVIEW_GITHUB_REPO")
+        os.environ.get("RAWCHARTING_GITHUB_REPO")
         or cfg.get("github_repo")
         or ver.get("github_repo")
         or ""
@@ -163,7 +163,7 @@ def _pick_release_download(release: dict[str, Any]) -> str:
         preferred = sorted(
             zip_assets,
             key=lambda a: (
-                0 if "openview" in str(a.get("name") or "").lower() else 1,
+                0 if "rawcharting" in str(a.get("name") or "").lower() else 1,
                 0 if "win" in str(a.get("name") or "").lower() else 1,
                 len(str(a.get("name") or "")),
             ),
@@ -596,7 +596,7 @@ class UpdateManager:
 
             extracted_root = _safe_extract_zip(DOWNLOAD_ZIP_PATH, STAGING_DIR)
             if not (extracted_root / "backend" / "main.py").is_file():
-                raise ValueError("Downloaded archive is missing OpenView backend files.")
+                raise ValueError("Downloaded archive is missing RawCharting backend files.")
 
             if PENDING_DIR.exists():
                 shutil.rmtree(PENDING_DIR, ignore_errors=True)
@@ -621,7 +621,7 @@ class UpdateManager:
                 clickable=True,
                 error=None,
             )
-            logger.info("Downloaded and staged OpenView v%s for next launch.", meta["version"])
+            logger.info("Downloaded and staged RawCharting v%s for next launch.", meta["version"])
         except Exception as exc:
             tmp_zip.unlink(missing_ok=True)
             logger.warning("Failed to download/stage update: %s", exc)

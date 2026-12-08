@@ -1,6 +1,6 @@
 import { timeframeToMs, type OHLCV, type ReplayTick, type ReplayTickSource } from '@luxalgo/vela';
 import { api } from './api';
-import { stripProviderPrefix } from './openviewProvider';
+import { stripProviderPrefix } from './rawChartingProvider';
 
 interface SubTimeframePlan {
   subTf: string;
@@ -146,7 +146,7 @@ function subBarsToReplayTicks(
   return ticks;
 }
 
-export function createOpenViewReplayTicks(chart: {
+export function createRawChartingReplayTicks(chart: {
   readonly market: { readonly symbol?: string; readonly timeframe?: string };
 }): ReplayTickSource {
   const cache = new Map<string, CachedSubSeries>();

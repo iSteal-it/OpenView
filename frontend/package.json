@@ -1,7 +1,8 @@
 {
-  "name": "openview-frontend",
+  "name": "rawcharting-frontend",
   "private": true,
   "version": "1.0.3",
+  "description": "Lightweight, minimalist TradingView alternative—100% free. Includes AI chart analysis, bar/candle replay, backtesting, and all pro charting tools.",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",

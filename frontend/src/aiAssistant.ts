@@ -409,7 +409,7 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
     const empty = document.createElement('div');
     empty.className = 'ai-empty';
     empty.innerHTML = `
-      <strong>OpenView Gemini Copilot</strong><br>
+      <strong>RawCharting Gemini Copilot</strong><br>
       Default: <code>gemini-4-hydrogen</code> at <code>XHIGH</code> thinking.<br><br>
       Try asking:<br>
       • <em>"Switch to GBPJPY 1h, take a snapshot and mark key SNR levels"</em><br>
@@ -613,7 +613,7 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
 
   async function switchAndWaitForChartAndIndicators(targetSym: string, targetTf: string): Promise<void> {
     const cur = deps.getActiveMarket();
-    const cleanSym = targetSym.replace(/^openview:/i, '').trim() || cur.symbol;
+    const cleanSym = targetSym.replace(/^rawcharting:/i, '').trim() || cur.symbol;
     const marketChanged = cleanSym !== cur.symbol || targetTf !== cur.timeframe;
 
     if (!marketChanged) {

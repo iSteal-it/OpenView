@@ -84,7 +84,7 @@ export function attachDraggablePanel(opts: DraggablePanelOptions): DraggablePane
   let lastAppliedTop = 0;
   let clickSuppressTimer: number | null = null;
 
-  element.classList.add('ov-draggable-panel');
+  element.classList.add('rc-draggable-panel');
 
   function resolveBounds(): HTMLElement | null {
     return (
@@ -190,7 +190,7 @@ export function attachDraggablePanel(opts: DraggablePanelOptions): DraggablePane
       if (Math.hypot(dx, dy) < 4) return;
       dragging = true;
       element.classList.add('is-dragging');
-      document.body.classList.add('ov-dragging-panel');
+      document.body.classList.add('rc-dragging-panel');
     }
 
     e.preventDefault();
@@ -212,7 +212,7 @@ export function attachDraggablePanel(opts: DraggablePanelOptions): DraggablePane
     activePointerId = null;
     dragging = false;
     element.classList.remove('is-dragging');
-    document.body.classList.remove('ov-dragging-panel');
+    document.body.classList.remove('rc-dragging-panel');
 
     if (wasDragging) {
       storedPos = { left: lastAppliedLeft, top: lastAppliedTop };

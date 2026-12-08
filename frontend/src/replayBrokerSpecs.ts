@@ -102,7 +102,7 @@ export function clearBrokerSymbolSpecs(): void {
 }
 
 function stripProviderPrefix(symbol: string): string {
-  return symbol.replace(/^openview:/i, '').trim();
+  return symbol.replace(/^rawcharting:/i, '').trim();
 }
 
 export function getBrokerSymbolSpec(symbol: string): BrokerSymbolSpec | null {

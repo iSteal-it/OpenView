@@ -68,13 +68,13 @@ export function initUpdateManager(): UpdateManagerHandle {
     ui.railBtn.classList.toggle('is-update-error', isAvailError);
     ui.badge.classList.toggle('hidden', !(isReady || isDownloading));
 
-    let tooltip = `OpenView v${st.current_version} — Up to date`;
+    let tooltip = `RawCharting v${st.current_version} — Up to date`;
     if (st.status === 'not_configured') {
-      tooltip = `OpenView v${st.current_version} — Up to date`;
+      tooltip = `RawCharting v${st.current_version} — Up to date`;
     } else if (st.status === 'checking' || st.status === 'idle') {
-      tooltip = `OpenView v${st.current_version} — Checking for updates...`;
+      tooltip = `RawCharting v${st.current_version} — Checking for updates...`;
     } else if (st.status === 'error' && !st.update_available) {
-      tooltip = `OpenView v${st.current_version} — Could not check GitHub updates`;
+      tooltip = `RawCharting v${st.current_version} — Could not check GitHub updates`;
     } else if (isDownloading) {
       const pct = st.download_progress > 0 ? ` (${st.download_progress}%)` : '';
       tooltip = `Downloading update v${st.latest_version}${pct}...`;
@@ -89,7 +89,7 @@ export function initUpdateManager(): UpdateManagerHandle {
     ui.latestVer.textContent = `New: v${st.latest_version}`;
 
     if (restarting) {
-      ui.statusMsg.textContent = 'Applying update and restarting OpenView...';
+      ui.statusMsg.textContent = 'Applying update and restarting RawCharting...';
       ui.laterBtn.disabled = true;
       ui.restartBtn.disabled = true;
       ui.retryBtn.classList.add('hidden');
@@ -98,14 +98,14 @@ export function initUpdateManager(): UpdateManagerHandle {
 
     if (isDownloading) {
       const pct = st.download_progress > 0 ? ` (${st.download_progress}%)` : '';
-      ui.statusMsg.textContent = `Downloading OpenView v${st.latest_version}${pct}...`;
+      ui.statusMsg.textContent = `Downloading RawCharting v${st.latest_version}${pct}...`;
       ui.laterBtn.textContent = 'Close';
       ui.laterBtn.classList.remove('hidden');
       ui.restartBtn.classList.add('hidden');
       ui.retryBtn.classList.add('hidden');
     } else if (isReady) {
       ui.statusMsg.textContent =
-        `OpenView v${st.latest_version} has been downloaded and will apply automatically on your next launch, or you can restart now.`;
+        `RawCharting v${st.latest_version} has been downloaded and will apply automatically on your next launch, or you can restart now.`;
       ui.laterBtn.textContent = 'Apply on Next Launch';
       ui.laterBtn.classList.remove('hidden');
       ui.laterBtn.disabled = false;
@@ -115,10 +115,10 @@ export function initUpdateManager(): UpdateManagerHandle {
 
       if (notifiedReadyVersion !== st.latest_version) {
         notifiedReadyVersion = st.latest_version;
-        showAppToast(`OpenView v${st.latest_version} downloaded — ready for next launch`, 'success', 3200);
+        showAppToast(`RawCharting v${st.latest_version} downloaded — ready for next launch`, 'success', 3200);
       }
     } else if (isAvailError) {
-      ui.statusMsg.textContent = st.error || `Could not download OpenView v${st.latest_version}.`;
+      ui.statusMsg.textContent = st.error || `Could not download RawCharting v${st.latest_version}.`;
       ui.laterBtn.textContent = 'Close';
       ui.laterBtn.classList.remove('hidden');
       ui.laterBtn.disabled = false;
@@ -126,7 +126,7 @@ export function initUpdateManager(): UpdateManagerHandle {
       ui.retryBtn.classList.remove('hidden');
       ui.retryBtn.disabled = false;
     } else {
-      ui.statusMsg.textContent = `OpenView v${st.current_version} is up to date.`;
+      ui.statusMsg.textContent = `RawCharting v${st.current_version} is up to date.`;
       ui.laterBtn.textContent = 'Close';
       ui.restartBtn.classList.add('hidden');
       ui.retryBtn.classList.add('hidden');
@@ -164,7 +164,7 @@ export function initUpdateManager(): UpdateManagerHandle {
         ui.railBtn.disabled = true;
         ui.railBtn.classList.remove('is-downloading', 'is-update-ready', 'is-update-error');
         ui.badge.classList.add('hidden');
-        setButtonTooltip(`OpenView v${st.current_version} — Update check timed out`);
+        setButtonTooltip(`RawCharting v${st.current_version} — Update check timed out`);
         return;
       }
 
@@ -192,8 +192,8 @@ export function initUpdateManager(): UpdateManagerHandle {
       ui.badge.classList.add('hidden');
       setButtonTooltip(
         isMissingRoute
-          ? 'OpenView — Restart app to activate update checker'
-          : 'OpenView — Update check unavailable',
+          ? 'RawCharting — Restart app to activate update checker'
+          : 'RawCharting — Update check unavailable',
       );
     }
   }
@@ -255,7 +255,7 @@ export function initUpdateManager(): UpdateManagerHandle {
           }
         }
         restarting = false;
-        ui.statusMsg.textContent = 'Update is staged — please relaunch OpenView manually if it did not reopen.';
+        ui.statusMsg.textContent = 'Update is staged — please relaunch RawCharting manually if it did not reopen.';
         ui.laterBtn.disabled = false;
       };
       void waitReload();

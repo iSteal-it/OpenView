@@ -109,8 +109,8 @@ interface PersistedReplaySimState {
   closedTrades: ReplayClosedTrade[];
 }
 
-export const REPLAY_SIM_STORAGE_KEY = 'openview_replay_sim_v1';
-export const LIVE_DEMO_SIM_STORAGE_KEY = 'openview_live_demo_sim_v1';
+export const REPLAY_SIM_STORAGE_KEY = 'rawcharting_replay_sim_v1';
+export const LIVE_DEMO_SIM_STORAGE_KEY = 'rawcharting_live_demo_sim_v1';
 
 export const DEFAULT_SIM_CONFIG: ReplaySimConfig = {
   initialBalance: 1000,

@@ -5,7 +5,7 @@ cd /d "%~dp0"
 set "PATH=C:\Program Files\nodejs;%PATH%"
 
 if not exist "backend\.venv\Scripts\python.exe" (
-    echo [ERROR] OpenView is not set up yet. Double-click setup.bat first.
+    echo [ERROR] RawCharting is not set up yet. Double-click setup.bat first.
     pause
     exit /b 1
 )

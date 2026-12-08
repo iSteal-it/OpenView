@@ -106,10 +106,10 @@ export function refineMt5ServerClock(): Promise<void> {
 }
 
 export function stripProviderPrefix(symbol: string): string {
-  return symbol.replace(/^openview:/i, '').trim();
+  return symbol.replace(/^rawcharting:/i, '').trim();
 }
 
-export class OpenViewLiveBridge {
+export class RawChartingLiveBridge {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private currentSymbol: string;
@@ -425,13 +425,13 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
   });
 }
 
-export interface OpenViewProviderOptions {
+export interface RawChartingProviderOptions {
   onRangeError?: () => void;
 }
 
-export function createOpenViewDataProvider(
-  liveBridge: OpenViewLiveBridge,
-  opts?: OpenViewProviderOptions,
+export function createRawChartingDataProvider(
+  liveBridge: RawChartingLiveBridge,
+  opts?: RawChartingProviderOptions,
 ): DataProvider {
   // Lightweight LRU cache for recent (symbol, tf) series so switching back is near-instant.
   const MAX_CACHED_SERIES = 12;
@@ -481,7 +481,7 @@ export function createOpenViewDataProvider(
   return {
     info(): ProviderInfo {
       return {
-        name: 'openview',
+        name: 'rawcharting',
         displayName: `${latestBrokerName} MT5`,
         supportedTimeframes: ['1m', '5m', '15m', '30m', '1h', '4h', '1D', '1W'],
         capabilities: {

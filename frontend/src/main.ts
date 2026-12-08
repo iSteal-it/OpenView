@@ -17,7 +17,7 @@ import { flashButtonConfirm, initGlobalButtonFeedback, showAppToast } from './bu
 import { initNewsPanel, type NewsPanelHandle } from './newsPanel';
 import { createOhlcStatusline, type OhlcStatuslineHandle } from './ohlcStatusline';
 import { ParallelPineEngine } from './parallelPineEngine';
-import { createOpenViewReplayTicks } from './replayTickSource';
+import { createRawChartingReplayTicks } from './replayTickSource';
 import { normalizeBrokerSymbol } from './replayBrokerSpecs';
 import { LIVE_DEMO_SIM_STORAGE_KEY, REPLAY_SIM_STORAGE_KEY } from './replaySimulator';
 import {
@@ -46,15 +46,15 @@ import {
   type WatchlistTick,
 } from './api';
 import {
-  createOpenViewDataProvider,
+  createRawChartingDataProvider,
   fetchMt5ServerTime,
-  OpenViewLiveBridge,
+  RawChartingLiveBridge,
   refineMt5ServerClock,
   resolveMt5ExchangeZone,
   setActiveBrokerName,
   setMt5ServerOffsetMs,
   stripProviderPrefix,
-} from './openviewProvider';
+} from './rawChartingProvider';
 import {
   EXCHANGE_TIMEZONE_ID,
   createTimezonePicker,
@@ -63,9 +63,9 @@ import {
   type TimezonePickerHandle,
 } from './timezonePicker';
 
-const LOCAL_CUSTOM_PREFS_KEY = 'openview.chart.customization.v1';
-const LOCAL_RIGHT_PANEL_KEY = 'openview.chart.rightPanel.v1';
-const LOCAL_LIVE_DEMO_ENABLED_KEY = 'openview.liveDemo.enabled.v1';
+const LOCAL_CUSTOM_PREFS_KEY = 'rawcharting.chart.customization.v1';
+const LOCAL_RIGHT_PANEL_KEY = 'rawcharting.chart.rightPanel.v1';
+const LOCAL_LIVE_DEMO_ENABLED_KEY = 'rawcharting.liveDemo.enabled.v1';
 type RightPanelKind = 'watchlist' | 'news' | 'gemini';
 
 interface LocalCustomPrefs {
@@ -356,8 +356,8 @@ async function bootstrap() {
     pendingRangeError = false;
   }
 
-  const liveBridge = new OpenViewLiveBridge(activeSymbol, activeTf);
-  const provider = createOpenViewDataProvider(liveBridge, {
+  const liveBridge = new RawChartingLiveBridge(activeSymbol, activeTf);
+  const provider = createRawChartingDataProvider(liveBridge, {
     onRangeError: () => {
       pendingRangeError = true;
     },
@@ -413,7 +413,7 @@ async function bootstrap() {
 
   const pineEngine = new ParallelPineEngine();
   chart.registerEngine('pine', pineEngine);
-  chart.data.registerProvider('openview', provider);
+  chart.data.registerProvider('rawcharting', provider);
 
   // ---------------- Status UI & MT5 Terminal Switcher ----------------
   let latestMt5Status: Mt5Status | null = null;
@@ -440,7 +440,7 @@ async function bootstrap() {
 
   function updateDocumentTitle(): void {
     const broker = activeBrokerLabel();
-    document.title = latestMt5Status?.connected ? `${activeSymbol} · ${broker} · OpenView` : `${activeSymbol} · OpenView`;
+    document.title = latestMt5Status?.connected ? `${activeSymbol} · ${broker} · RawCharting` : `${activeSymbol} · RawCharting`;
   }
 
   function renderTerminalMenu(): void {
@@ -789,7 +789,7 @@ async function bootstrap() {
   // ---------------- Market / Symbol / Timeframe ----------------
   function resolveChartSymbol(sym: string): string {
     const clean = stripProviderPrefix(sym);
-    return chart.data.resolve(clean) ? clean : `openview:${clean}`;
+    return chart.data.resolve(clean) ? clean : `rawcharting:${clean}`;
   }
 
   function updateMarketUI() {
@@ -1138,7 +1138,7 @@ async function bootstrap() {
   });
 
   const unregisterTimeAxisAction = registerWidgetAction({
-    id: 'openview.custom-timezone',
+    id: 'rawcharting.custom-timezone',
     target: 'context:time-axis',
     label: 'Custom time zone…',
     order: -5,
@@ -2215,7 +2215,7 @@ async function bootstrap() {
   let suspendReplayEnd = false;
   let lastReplayStartSeq = 0;
   let replayTickProgress: { cursorTime: number; index: number; count: number } | null = null;
-  const replayTickSource = createOpenViewReplayTicks(chart);
+  const replayTickSource = createRawChartingReplayTicks(chart);
   chart.replay.setTicks(replayTickSource);
 
   function getReplaySpeed() {
