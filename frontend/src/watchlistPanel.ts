@@ -64,6 +64,7 @@ export interface WatchlistPanelDeps {
 
 export interface WatchlistPanelHandle {
   loadFromServer: () => Promise<void>;
+  setOpen: (open: boolean) => void;
   onTicks: (items: WatchlistTick[]) => void;
   clearTicks: () => void;
   setActiveSymbol: (symbol: string) => void;
@@ -394,6 +395,8 @@ export function initWatchlistPanel(deps: WatchlistPanelDeps): WatchlistPanelHand
 
   const tickMap = new Map<string, WatchlistTick>();
   const rowDomMap = new Map<string, RowDomRefs>();
+  let isOpen = !ui.panel.classList.contains('hidden');
+  let dirtyTicks = false;
 
   let targetSectionId: string | null = null;
   let editingSectionId: string | null = null;
@@ -2001,6 +2004,11 @@ export function initWatchlistPanel(deps: WatchlistPanelDeps): WatchlistPanelHand
     }
   }
 
+  function setCellState(cell: HTMLSpanElement, className: string, text: string): void {
+    if (cell.className !== className) cell.className = className;
+    if (cell.textContent !== text) cell.textContent = text;
+  }
+
   function renderCellContent(
     cell: HTMLSpanElement,
     key: WatchlistColumnKey,
@@ -2009,72 +2017,64 @@ export function initWatchlistPanel(deps: WatchlistPanelDeps): WatchlistPanelHand
     const digits = tick?.digits ?? 5;
     switch (key) {
       case 'last':
-        cell.className = 'wl-num-cell wl-price';
-        cell.textContent = tick ? formatPrice(tick.price, digits) : '--';
+        setCellState(cell, 'wl-num-cell wl-price', tick ? formatPrice(tick.price, digits) : '--');
         return;
       case 'bid':
-        cell.className = 'wl-num-cell wl-price';
-        cell.textContent = tick ? formatPrice(tick.bid ?? tick.price, digits) : '--';
+        setCellState(cell, 'wl-num-cell wl-price', tick ? formatPrice(tick.bid ?? tick.price, digits) : '--');
         return;
       case 'ask':
-        cell.className = 'wl-num-cell wl-price';
-        cell.textContent = tick ? formatPrice(tick.ask, digits) : '--';
+        setCellState(cell, 'wl-num-cell wl-price', tick ? formatPrice(tick.ask, digits) : '--');
         return;
       case 'spread':
-        cell.className = 'wl-num-cell wl-muted-num';
-        cell.textContent =
+        setCellState(
+          cell,
+          'wl-num-cell wl-muted-num',
           typeof tick?.spread === 'number' && Number.isFinite(tick.spread)
             ? String(tick.spread)
-            : '--';
+            : '--',
+        );
         return;
       case 'high':
-        cell.className = 'wl-num-cell wl-price';
-        cell.textContent = tick ? formatPrice(tick.high, digits) : '--';
+        setCellState(cell, 'wl-num-cell wl-price', tick ? formatPrice(tick.high, digits) : '--');
         return;
       case 'low':
-        cell.className = 'wl-num-cell wl-price';
-        cell.textContent = tick ? formatPrice(tick.low, digits) : '--';
+        setCellState(cell, 'wl-num-cell wl-price', tick ? formatPrice(tick.low, digits) : '--');
         return;
       case 'open':
-        cell.className = 'wl-num-cell wl-price';
-        cell.textContent = tick ? formatPrice(tick.open, digits) : '--';
+        setCellState(cell, 'wl-num-cell wl-price', tick ? formatPrice(tick.open, digits) : '--');
         return;
       case 'prevClose':
-        cell.className = 'wl-num-cell wl-price';
-        cell.textContent = tick ? formatPrice(tick.prev_close, digits) : '--';
+        setCellState(cell, 'wl-num-cell wl-price', tick ? formatPrice(tick.prev_close, digits) : '--');
         return;
       case 'change': {
         const chg = formatSignedChange(deriveTickChange(tick), digits);
-        cell.className = `wl-num-cell wl-chg ${chg.cls}`;
-        cell.textContent = chg.text;
+        setCellState(cell, `wl-num-cell wl-chg ${chg.cls}`, chg.text);
         return;
       }
       case 'changePct': {
         const pct = formatChangePct(tick?.change_pct);
-        cell.className = `wl-num-cell wl-chg ${pct.cls}`;
-        cell.textContent = pct.text;
+        setCellState(cell, `wl-num-cell wl-chg ${pct.cls}`, pct.text);
         return;
       }
       case 'volume':
-        cell.className = 'wl-num-cell wl-muted-num';
-        cell.textContent = formatVolumeCompact(tick?.volume);
+        setCellState(cell, 'wl-num-cell wl-muted-num', formatVolumeCompact(tick?.volume));
         return;
       case 'time': {
-        cell.className = 'wl-num-cell wl-muted-num';
         const ms = tick?.time_ms;
-        cell.textContent =
+        setCellState(
+          cell,
+          'wl-num-cell wl-muted-num',
           typeof ms === 'number' && Number.isFinite(ms) && ms > 0
             ? (deps.formatTime ? deps.formatTime(ms) : defaultTimeFmt(ms))
-            : '--';
+            : '--',
+        );
         return;
       }
       case 'swapLong':
-        cell.className = 'wl-num-cell wl-muted-num';
-        cell.textContent = formatSwapValue(tick?.swap_long);
+        setCellState(cell, 'wl-num-cell wl-muted-num', formatSwapValue(tick?.swap_long));
         return;
       case 'swapShort':
-        cell.className = 'wl-num-cell wl-muted-num';
-        cell.textContent = formatSwapValue(tick?.swap_short);
+        setCellState(cell, 'wl-num-cell wl-muted-num', formatSwapValue(tick?.swap_short));
         return;
     }
   }
@@ -2601,10 +2601,26 @@ export function initWatchlistPanel(deps: WatchlistPanelDeps): WatchlistPanelHand
         renderWatchlist();
       }
     },
+    setOpen: (open: boolean) => {
+      isOpen = open;
+      if (open && dirtyTicks) {
+        dirtyTicks = false;
+        if (rowDomMap.size === 0 && getActiveSymbols().length > 0) {
+          renderWatchlist();
+        } else {
+          updatePricesInPlace();
+        }
+      }
+    },
     onTicks: (items: WatchlistTick[]) => {
       for (const item of items) {
         tickMap.set(item.symbol, item);
       }
+      if (!isOpen) {
+        dirtyTicks = true;
+        return;
+      }
+      dirtyTicks = false;
       if (rowDomMap.size === 0 && getActiveSymbols().length > 0) {
         renderWatchlist();
       } else {

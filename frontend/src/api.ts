@@ -176,11 +176,67 @@ export interface NativeIndicatorPref {
   visible?: boolean;
 }
 
+export interface Mt5ClosedTrade {
+  id: string;
+  position_id: number;
+  deal_ticket: number;
+  order_ticket: number;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  lots: number;
+  open_time: number;
+  open_price: number;
+  close_time: number;
+  close_price: number;
+  profit: number;
+  commission: number;
+  swap: number;
+  fee: number;
+  net_pnl: number;
+  reason: string;
+  comment: string;
+}
+
+export interface Mt5OpenPosition {
+  id: string;
+  position_id: number;
+  ticket: number;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  lots: number;
+  open_time: number;
+  open_price: number;
+  current_price: number;
+  sl: number | null;
+  tp: number | null;
+  profit: number;
+  commission: number;
+  swap: number;
+  fee: number;
+  net_pnl: number;
+  reason: string;
+  comment: string;
+}
+
+export interface Mt5TradeHistoryResponse {
+  symbol: string;
+  resolved_symbol: string;
+  digits: number;
+  account_currency: string;
+  account_login?: number | null;
+  server?: string | null;
+  from_ms: number;
+  to_ms: number;
+  closed_trades: Mt5ClosedTrade[];
+  open_positions: Mt5OpenPosition[];
+}
+
 export interface Preferences {
   symbol: string;
   timeframe: string;
   watchlist_open?: boolean;
   volume_visible?: boolean;
+  trade_history_visible?: boolean;
   theme?: 'light' | 'dark';
   timezone?: string | null;
   custom_timezones?: string[];
@@ -495,6 +551,25 @@ export const api = {
     return jsonFetch<BarsResponse>(`/api/bars?${params.toString()}`, { signal });
   },
 
+  getTradeHistory: (
+    symbol: string,
+    fromMs: number,
+    toMs: number,
+    includeOpen = true,
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams({
+      symbol,
+      from_ms: String(Math.floor(fromMs)),
+      to_ms: String(Math.floor(toMs)),
+      include_open: String(includeOpen),
+    });
+    return jsonFetch<Mt5TradeHistoryResponse>(`/api/trade-history?${params.toString()}`, {
+      signal,
+      cache: 'no-store',
+    });
+  },
+
   getPreferences: () => jsonFetch<Preferences>('/api/storage/preferences'),
 
   savePreferences: (
@@ -503,6 +578,7 @@ export const api = {
       timeframe: string;
       watchlist_open?: boolean;
       volume_visible?: boolean;
+      trade_history_visible?: boolean;
       theme?: 'light' | 'dark';
       timezone?: string | null;
       custom_timezones?: string[];

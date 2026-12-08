@@ -21,6 +21,11 @@ import { createRawChartingReplayTicks } from './replayTickSource';
 import { normalizeBrokerSymbol } from './replayBrokerSpecs';
 import { LIVE_DEMO_SIM_STORAGE_KEY, REPLAY_SIM_STORAGE_KEY } from './replaySimulator';
 import {
+  createMt5TradeHistoryController,
+  registerMt5TradeHistoryLayer,
+  type Mt5TradeHistoryController,
+} from './mt5TradeHistory';
+import {
   LIVE_TRADES_LAYER_ID,
   REPLAY_TRADES_LAYER_ID,
   registerReplayTradeOverlayLayer,
@@ -66,6 +71,7 @@ import {
 const LOCAL_CUSTOM_PREFS_KEY = 'rawcharting.chart.customization.v1';
 const LOCAL_RIGHT_PANEL_KEY = 'rawcharting.chart.rightPanel.v1';
 const LOCAL_LIVE_DEMO_ENABLED_KEY = 'rawcharting.liveDemo.enabled.v1';
+const LOCAL_TRADE_HISTORY_ENABLED_KEY = 'rawcharting.tradeHistory.enabled.v1';
 type RightPanelKind = 'watchlist' | 'news' | 'gemini';
 
 interface LocalCustomPrefs {
@@ -136,6 +142,8 @@ const el = {
   themeIconSun: byId<SVGElement>('theme-icon-sun'),
   themeIconMoon: byId<SVGElement>('theme-icon-moon'),
   chartSettingsBtn: byId<HTMLButtonElement>('chart-settings-btn'),
+  tradeHistoryBtn: byId<HTMLButtonElement>('trade-history-btn'),
+  tradeHistoryCount: byId<HTMLSpanElement>('trade-history-count'),
   statusPill: byId<HTMLButtonElement>('status-pill'),
   statusText: byId<HTMLSpanElement>('status-text'),
   terminalMenu: byId<HTMLDivElement>('terminal-menu'),
@@ -143,6 +151,8 @@ const el = {
   tmList: byId<HTMLDivElement>('tm-list'),
   tmRefreshBtn: byId<HTMLButtonElement>('tm-refresh-btn'),
   chartContainer: byId<HTMLDivElement>('chart-container'),
+  chartSyncPill: byId<HTMLDivElement>('chart-sync-pill'),
+  chartSyncText: byId<HTMLSpanElement>('chart-sync-text'),
   connectionBanner: byId<HTMLDivElement>('connection-banner'),
   connectionBannerText: byId<HTMLSpanElement>('connection-banner-text'),
   retryConnectBtn: byId<HTMLButtonElement>('retry-connect-btn'),
@@ -222,19 +232,19 @@ function initialBarsForTimeframe(tf: string): number {
     case '1m':
     case '5m':
     case '15m':
-      return 2000;
+      return 1500;
     case '30m':
-      return 1500;
-    case '1h':
       return 1200;
+    case '1h':
+      return 1000;
     case '4h':
-      return 800;
+      return 600;
     case '1D':
-      return 500;
+      return 400;
     case '1W':
-      return 300;
+      return 250;
     default:
-      return 1500;
+      return 1200;
   }
 }
 
@@ -243,19 +253,19 @@ function historyStepForTimeframe(tf: string): number {
     case '1m':
     case '5m':
     case '15m':
-      return 5000;
-    case '30m':
-      return 4000;
-    case '1h':
-      return 2500;
-    case '4h':
       return 1500;
-    case '1D':
+    case '30m':
+      return 1200;
+    case '1h':
       return 1000;
+    case '4h':
+      return 600;
+    case '1D':
+      return 400;
     case '1W':
-      return 300;
+      return 150;
     default:
-      return 3000;
+      return 1000;
   }
 }
 
@@ -278,6 +288,14 @@ async function bootstrap() {
   let activeTf = prefs.timeframe || '1h';
   let watchlistOpen = prefs.watchlist_open ?? true;
   let volumeVisible = prefs.volume_visible ?? true;
+  let tradeHistoryEnabled = (() => {
+    if (typeof prefs.trade_history_visible === 'boolean') return prefs.trade_history_visible;
+    try {
+      return localStorage.getItem(LOCAL_TRADE_HISTORY_ENABLED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  })();
 
   const hasBackendExtended =
     Object.prototype.hasOwnProperty.call(prefs, 'chart_config') ||
@@ -341,18 +359,63 @@ async function bootstrap() {
   let currentBarsTarget = initialBarsForTimeframe(activeTf);
   let oldestLoadedTime = Infinity;
   let loadedBarsCount = 0;
-  let historyAtGenesis = false;
+  let historyGenesisCooldownUntil = 0;
+  let consecutiveEmptyGenesis = 0;
+  let genesisRetryTimer: number | null = null;
+  let preExtendOldestTime = Infinity;
+  let preExtendBarsCount = 0;
+  let historySyncPillActive = false;
   let extendingHistory = false;
+  let explicitScrollBackPending = false;
   let pendingRangeError = false;
   let switchingMarket = false;
   let switchSeq = 0;
+  let syncPillTimer: number | null = null;
+
+  function showChartSyncStatus(symbol: string, message?: string) {
+    if (syncPillTimer !== null) {
+      clearTimeout(syncPillTimer);
+      syncPillTimer = null;
+    }
+    el.chartSyncText.textContent = message || `Syncing ${stripProviderPrefix(symbol)} history from MT5…`;
+    el.chartSyncPill.classList.remove('hidden');
+  }
+
+  function scheduleChartSyncStatus(symbol: string, message?: string) {
+    if (syncPillTimer !== null) {
+      clearTimeout(syncPillTimer);
+    }
+    syncPillTimer = window.setTimeout(() => {
+      syncPillTimer = null;
+      if (switchingMarket || extendingHistory) {
+        showChartSyncStatus(symbol, message);
+      }
+    }, 350);
+  }
+
+  function hideChartSyncStatus() {
+    if (syncPillTimer !== null) {
+      clearTimeout(syncPillTimer);
+      syncPillTimer = null;
+    }
+    el.chartSyncPill.classList.add('hidden');
+  }
 
   function resetHistoryPaginationState(nextBars: number) {
+    if (genesisRetryTimer !== null) {
+      clearTimeout(genesisRetryTimer);
+      genesisRetryTimer = null;
+    }
     currentBarsTarget = nextBars;
     oldestLoadedTime = Infinity;
     loadedBarsCount = 0;
-    historyAtGenesis = false;
+    historyGenesisCooldownUntil = 0;
+    consecutiveEmptyGenesis = 0;
+    preExtendOldestTime = Infinity;
+    preExtendBarsCount = 0;
+    historySyncPillActive = false;
     extendingHistory = false;
+    explicitScrollBackPending = false;
     pendingRangeError = false;
   }
 
@@ -361,10 +424,14 @@ async function bootstrap() {
     onRangeError: () => {
       pendingRangeError = true;
     },
+    onColdSyncing: (sym) => {
+      showChartSyncStatus(sym, `Downloading ${sym} candles from MT5…`);
+    },
   });
 
   registerReplayTradeOverlayLayer(REPLAY_TRADES_LAYER_ID);
   registerReplayTradeOverlayLayer(LIVE_TRADES_LAYER_ID);
+  registerMt5TradeHistoryLayer();
 
   const chart = new Vela(el.chartContainer, {
     symbol: activeSymbol,
@@ -426,6 +493,7 @@ async function bootstrap() {
   let updateManager: UpdateManagerHandle | null = null;
   let replayTrading: ReplayTradingController | null = null;
   let liveTrading: ReplayTradingController | null = null;
+  let mt5TradeHistory: Mt5TradeHistoryController | null = null;
   let liveDemoEnabled = (() => {
     try {
       return localStorage.getItem(LOCAL_LIVE_DEMO_ENABLED_KEY) === 'true';
@@ -650,6 +718,8 @@ async function bootstrap() {
         }
       }
 
+      mt5TradeHistory?.onAccountChanged();
+      mt5TradeHistory?.onBarsUpdated();
       const label = res.status.broker_name || term.broker_name || 'MT5';
       showAppToast(`Connected to ${label}${res.status.server ? ` (${res.status.server})` : ''}`);
     } catch (err: any) {
@@ -665,6 +735,8 @@ async function bootstrap() {
     const wasConnected = latestMt5Status?.connected === true;
     const prevBroker = latestMt5Status?.broker_name ?? null;
     const prevActivePath = latestMt5Status?.active_terminal_path ?? null;
+    const prevLogin = latestMt5Status?.account_login ?? null;
+    const prevServer = latestMt5Status?.server ?? null;
     latestMt5Status = status;
 
     if (status.connected) {
@@ -719,6 +791,14 @@ async function bootstrap() {
     updateDocumentTitle();
     ohlcStatusline?.refreshStatus();
     liveTrading?.syncUI();
+    if (
+      wasConnected !== status.connected ||
+      prevActivePath !== (status.active_terminal_path ?? null) ||
+      prevLogin !== (status.account_login ?? null) ||
+      prevServer !== (status.server ?? null)
+    ) {
+      mt5TradeHistory?.onAccountChanged();
+    }
   }
 
   el.statusPill.addEventListener('click', (e) => {
@@ -827,7 +907,8 @@ async function bootstrap() {
 
   // ---------------- Deep History (Auto-Extend on Scroll Left) ----------------
   function maybeLoadOlderHistory(vp: { from: number; to: number } | null) {
-    if (!vp || historyAtGenesis || extendingHistory || switchingMarket) return;
+    if (!vp || extendingHistory || switchingMarket) return;
+    if (Date.now() < historyGenesisCooldownUntil) return;
     if (chart.replay.state.active) return;
     if (latestMt5Status && !latestMt5Status.connected) return;
     if (!Number.isFinite(oldestLoadedTime) || currentBarsTarget >= MAX_BARS_TARGET) return;
@@ -835,13 +916,31 @@ async function bootstrap() {
     // oldest candle never yields vp.from < oldestLoadedTime; trigger near or at the left edge.
     const prefetchMs = HISTORY_PREFETCH_BARS * timeframeToMs(activeTf);
     if (vp.from <= oldestLoadedTime + prefetchMs) {
-      extendingHistory = true;
-      pendingRangeError = false;
-      currentBarsTarget = Math.min(
+      const nextTarget = Math.min(
         MAX_BARS_TARGET,
         Math.max(currentBarsTarget, loadedBarsCount) + historyStepForTimeframe(activeTf),
       );
-      void chart.setMarket({ bars: currentBarsTarget });
+      if (nextTarget <= currentBarsTarget) return;
+      if (genesisRetryTimer !== null) {
+        clearTimeout(genesisRetryTimer);
+        genesisRetryTimer = null;
+      }
+      extendingHistory = true;
+      explicitScrollBackPending = true;
+      pendingRangeError = false;
+      preExtendOldestTime = oldestLoadedTime;
+      preExtendBarsCount = loadedBarsCount;
+      currentBarsTarget = nextTarget;
+      historySyncPillActive = true;
+      scheduleChartSyncStatus(
+        activeSymbol,
+        `Loading older ${stripProviderPrefix(activeSymbol)} history from MT5…`,
+      );
+      void chart.setMarket({ bars: currentBarsTarget }).catch(() => {
+        extendingHistory = false;
+        historySyncPillActive = false;
+        if (!switchingMarket) hideChartSyncStatus();
+      });
     }
   }
 
@@ -852,26 +951,78 @@ async function bootstrap() {
 
   chart.on('history:complete', ({ reason, oldestTime, barsLoaded }) => {
     extendingHistory = false;
+    const wasExplicitScroll = explicitScrollBackPending;
+    explicitScrollBackPending = false;
+
+    const prevOldest = preExtendOldestTime;
+    const prevCount = preExtendBarsCount;
+    const madeProgress =
+      (barsLoaded > 0 && barsLoaded > prevCount) ||
+      (oldestTime > 0 && Number.isFinite(prevOldest) && oldestTime < prevOldest);
+
     if (barsLoaded > 0) {
       loadedBarsCount = barsLoaded;
       currentBarsTarget = Math.max(currentBarsTarget, barsLoaded);
     }
     if (oldestTime > 0) oldestLoadedTime = oldestTime;
+
     const rangeErrored = pendingRangeError;
     pendingRangeError = false;
-    if (reason === 'genesis' && !rangeErrored) {
-      historyAtGenesis = true;
+
+    if (madeProgress) {
+      consecutiveEmptyGenesis = 0;
+      historyGenesisCooldownUntil = 0;
+    }
+
+    if (reason === 'genesis' && !rangeErrored && wasExplicitScroll && !madeProgress) {
+      consecutiveEmptyGenesis += 1;
+      if (consecutiveEmptyGenesis <= 2) {
+        // MT5 may still be downloading older history asynchronously after the first empty response.
+        const retryDelayMs = consecutiveEmptyGenesis === 1 ? 1800 : 3200;
+        historyGenesisCooldownUntil = Date.now() + retryDelayMs;
+        const retrySeq = switchSeq;
+        if (genesisRetryTimer !== null) clearTimeout(genesisRetryTimer);
+        genesisRetryTimer = window.setTimeout(() => {
+          genesisRetryTimer = null;
+          if (retrySeq !== switchSeq || switchingMarket || extendingHistory) return;
+          maybeLoadOlderHistory(chart.getVisibleRange());
+        }, retryDelayMs + 40);
+        if (historySyncPillActive && !switchingMarket) {
+          showChartSyncStatus(
+            activeSymbol,
+            `Syncing older ${stripProviderPrefix(activeSymbol)} history from MT5…`,
+          );
+        }
+      } else {
+        historyGenesisCooldownUntil =
+          Date.now() + Math.min(30_000, 4_000 * (consecutiveEmptyGenesis - 1));
+        historySyncPillActive = false;
+        if (!switchingMarket) hideChartSyncStatus();
+      }
+      mt5TradeHistory?.onBarsUpdated();
       return;
     }
-    if (reason === 'depth') {
+
+    historySyncPillActive = false;
+    if (!switchingMarket) {
+      hideChartSyncStatus();
+    }
+
+    if (reason === 'aborted' || rangeErrored) {
+      historyGenesisCooldownUntil = Date.now() + 1500;
+    }
+
+    if (reason === 'depth' && !rangeErrored) {
       requestAnimationFrame(() => {
         maybeLoadOlderHistory(chart.getVisibleRange());
       });
     }
+    mt5TradeHistory?.onBarsUpdated();
   });
 
   chart.on('viewport:changed', (vp) => {
     maybeLoadOlderHistory(vp);
+    mt5TradeHistory?.onViewportChanged(vp);
   });
 
   let configSaveTimer: number | null = null;
@@ -922,6 +1073,7 @@ async function bootstrap() {
         timeframe: activeTf,
         watchlist_open: watchlistOpen,
         volume_visible: volumeVisible,
+        trade_history_visible: tradeHistoryEnabled,
         theme: activeTheme,
         timezone: activeTimezoneChoice,
         custom_timezones: customTimezones,
@@ -1185,9 +1337,11 @@ async function bootstrap() {
     const nextBars = initialBarsForTimeframe(activeTf);
     resetHistoryPaginationState(nextBars);
     switchingMarket = true;
+    scheduleChartSyncStatus(activeSymbol);
     updateMarketUI();
+    mt5TradeHistory?.onMarketChanged();
     liveBridge.setActiveMarket(activeSymbol, activeTf);
-    persistPreferences();
+    scheduleConfigPersist();
 
     try {
       await chart.setMarket({
@@ -1198,6 +1352,8 @@ async function bootstrap() {
     } finally {
       if (mySeq === switchSeq) {
         switchingMarket = false;
+        hideChartSyncStatus();
+        mt5TradeHistory?.onBarsUpdated();
       }
     }
   }
@@ -1398,18 +1554,32 @@ async function bootstrap() {
   el.navResetViewBtn.addEventListener('click', resetChartView);
 
   // ---------------- Watchlist Panel (1-Hz Batched) ----------------
+  const watchlistTimeFmtCache = new Map<string, Intl.DateTimeFormat>();
+  function getWatchlistTimeFormatter(tz: string): Intl.DateTimeFormat {
+    let fmt = watchlistTimeFmtCache.get(tz);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat('en-GB', {
+        timeZone: tz,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      });
+      if (watchlistTimeFmtCache.size >= 8) {
+        const oldest = watchlistTimeFmtCache.keys().next().value;
+        if (oldest !== undefined) watchlistTimeFmtCache.delete(oldest);
+      }
+      watchlistTimeFmtCache.set(tz, fmt);
+    }
+    return fmt;
+  }
+
   watchlistPanel = initWatchlistPanel({
     getActiveSymbol: () => activeSymbol,
     formatTime: (ms: number) => {
       const tz = resolveDisplayTimezone(activeTimezoneChoice);
       try {
-        return new Intl.DateTimeFormat('en-GB', {
-          timeZone: tz,
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hourCycle: 'h23',
-        }).format(new Date(ms));
+        return getWatchlistTimeFormatter(tz).format(new Date(ms));
       } catch {
         const d = new Date(ms);
         return Number.isNaN(d.getTime()) ? '--' : d.toISOString().slice(11, 19);
@@ -1445,6 +1615,11 @@ async function bootstrap() {
     return watchlistOpen ? 'watchlist' : null;
   })();
 
+  function syncBackgroundSubscriptions() {
+    liveBridge.setWatchlistActive(activeRightPanel === 'watchlist' || liveDemoEnabled);
+    liveBridge.setTabVisible(document.visibilityState !== 'hidden');
+  }
+
   function setRightPanel(next: RightPanelKind | null, persist = true) {
     activeRightPanel = next;
     watchlistOpen = next === 'watchlist';
@@ -1452,8 +1627,10 @@ async function bootstrap() {
     if (next !== 'watchlist') {
       watchlistPanel?.closePopovers();
     }
+    watchlistPanel?.setOpen(next === 'watchlist');
     newsPanel?.setOpen(next === 'news', persist);
     aiHandle?.setOpen(next === 'gemini', persist);
+    syncBackgroundSubscriptions();
 
     const railMap: Array<[HTMLButtonElement, RightPanelKind]> = [
       [el.railWatchlistBtn, 'watchlist'],
@@ -2394,6 +2571,42 @@ async function bootstrap() {
   liveTrading.syncUI();
   ohlcStatusline?.refreshLayout();
 
+  mt5TradeHistory = createMt5TradeHistoryController({
+    chart,
+    toggleBtn: el.tradeHistoryBtn,
+    countBadge: el.tradeHistoryCount,
+    getMarket: () => ({ symbol: activeSymbol, timeframe: activeTf }),
+    getStatus: () => latestMt5Status,
+    getLatestBarTime: (symbol, tf) => liveBridge.getLatestBar(symbol, tf)?.time ?? null,
+    isSwitchingMarket: () => switchingMarket,
+    formatTime: (ms: number) =>
+      formatTimestampInZone(ms, resolveDisplayTimezone(activeTimezoneChoice)),
+    onToggleChange: (next) => {
+      tradeHistoryEnabled = next;
+      try {
+        localStorage.setItem(LOCAL_TRADE_HISTORY_ENABLED_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      persistPreferences();
+    },
+    onError: (msg) => {
+      showAppToast(msg, 'warn', 4200);
+    },
+  });
+  mt5TradeHistory.setEnabled(tradeHistoryEnabled, { notify: false });
+
+  el.tradeHistoryBtn.addEventListener('click', () => {
+    const next = !(mt5TradeHistory?.isEnabled() ?? false);
+    mt5TradeHistory?.setEnabled(next);
+    flashButtonConfirm(el.tradeHistoryBtn);
+    showAppToast(
+      next ? 'MT5 Trade History shown on chart' : 'MT5 Trade History hidden',
+      next ? 'success' : 'neutral',
+      1500,
+    );
+  });
+
   el.liveDemoToggleBtn.addEventListener('click', () => {
     liveDemoEnabled = !liveDemoEnabled;
     try {
@@ -2402,6 +2615,7 @@ async function bootstrap() {
       // ignore storage errors
     }
     syncLiveDemoToggleUI();
+    syncBackgroundSubscriptions();
     liveTrading?.syncUI();
     ohlcStatusline?.refreshLayout();
     if (isReplayModeVisible()) {
@@ -2435,8 +2649,14 @@ async function bootstrap() {
   });
 
   chart.on('load:end', () => {
+    hideChartSyncStatus();
     replayTrading?.syncUI();
     liveTrading?.syncUI();
+    mt5TradeHistory?.onBarsUpdated();
+  });
+
+  chart.on('data:unavailable', () => {
+    hideChartSyncStatus();
   });
 
   async function restoreSuspendedReplayCut(nextArmMode: ReplayArmMode, autoPlay = false) {
@@ -2594,6 +2814,7 @@ async function bootstrap() {
     liveBridge.setReplayActive(true);
     syncReplayUI();
     replayTrading?.onReplayStart(cursorTime ?? null);
+    mt5TradeHistory?.onReplayChanged();
   });
   chart.on('replay:tick', ({ cursorTime, index, count }) => {
     replayTickProgress = index + 1 < count ? { cursorTime, index, count } : null;
@@ -2604,6 +2825,7 @@ async function bootstrap() {
     replayTickProgress = null;
     syncReplayUI();
     replayTrading?.onReplayStep();
+    mt5TradeHistory?.onReplayChanged();
   });
   chart.on('replay:play', syncReplayUI);
   chart.on('replay:pause', syncReplayUI);
@@ -2615,6 +2837,7 @@ async function bootstrap() {
     liveBridge.setReplayActive(false);
     syncReplayUI();
     replayTrading?.onReplayEnd();
+    mt5TradeHistory?.onReplayChanged();
   });
 
   // Escape closes modals; Alt+R resets chart view; Ctrl+Z / Ctrl+Y undo & redo drawings
@@ -2859,8 +3082,10 @@ async function bootstrap() {
   updateManager = initUpdateManager();
 
   setRightPanel(activeRightPanel, false);
+  syncBackgroundSubscriptions();
 
   document.addEventListener('visibilitychange', () => {
+    syncBackgroundSubscriptions();
     if (document.visibilityState === 'hidden') {
       flushAllSessionState(true);
     }
@@ -2876,6 +3101,7 @@ async function bootstrap() {
     contextMenu.destroy();
     replayTrading?.destroy();
     liveTrading?.destroy();
+    mt5TradeHistory?.destroy();
     pineEngine.terminateAll();
     liveBridge.destroy();
   });

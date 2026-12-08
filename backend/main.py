@@ -34,15 +34,18 @@ class ClientSubscription:
     symbol: str
     tf: str
     replay_active: bool = False
+    watchlist_active: bool = True
+    tab_visible: bool = True
 
 
 class LiveHub:
-    """Manages WebSocket clients and runs a strict 1 Hz polling loop ONLY while clients are connected."""
+    """Manages WebSocket clients and runs an adaptive 1 Hz polling loop ONLY while clients are connected."""
 
     def __init__(self) -> None:
         self._clients: dict[int, ClientSubscription] = {}
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self._wake_event = asyncio.Event()
 
     async def register(self, ws: WebSocket, symbol: str, tf: str) -> int:
         await ws.accept()
@@ -66,17 +69,38 @@ class LiveHub:
         symbol: str | None = None,
         tf: str | None = None,
         replay_active: bool | None = None,
+        watchlist_active: bool | None = None,
+        tab_visible: bool | None = None,
     ) -> None:
+        should_wake = False
         async with self._lock:
             sub = self._clients.get(cid)
             if sub is None:
                 return
             if symbol is not None and symbol.strip():
-                sub.symbol = symbol.strip()
+                next_sym = symbol.strip()
+                if next_sym != sub.symbol:
+                    should_wake = True
+                sub.symbol = next_sym
             if tf is not None and tf.strip():
-                sub.tf = tf.strip()
+                next_tf = tf.strip()
+                if next_tf != sub.tf:
+                    should_wake = True
+                sub.tf = next_tf
             if replay_active is not None:
                 sub.replay_active = bool(replay_active)
+            if watchlist_active is not None:
+                next_wl = bool(watchlist_active)
+                if next_wl and not sub.watchlist_active:
+                    should_wake = True
+                sub.watchlist_active = next_wl
+            if tab_visible is not None:
+                next_vis = bool(tab_visible)
+                if next_vis and not sub.tab_visible:
+                    should_wake = True
+                sub.tab_visible = next_vis
+        if should_wake:
+            self._wake_event.set()
 
     async def stop_all(self) -> None:
         async with self._lock:
@@ -99,13 +123,14 @@ class LiveHub:
                     await asyncio.sleep(0.2)
                     continue
 
-                # Active-symbols-only rule: only non-replay open chart(s) + saved watchlist.
+                # Active-symbols-only rule: only non-replay open chart(s) + watchlist when subscribed.
                 chart_targets: set[tuple[str, str]] = {
                     (sub.symbol, sub.tf)
                     for _, sub in clients_snapshot
                     if not sub.replay_active and sub.symbol and sub.tf
                 }
-                watchlist_symbols = storage.get_watchlist()
+                need_watchlist = any(sub.watchlist_active for _, sub in clients_snapshot)
+                watchlist_symbols = storage.get_watchlist() if need_watchlist else []
 
                 try:
                     snapshot = await bridge.run(
@@ -163,18 +188,25 @@ class LiveHub:
                                     "type": "bar_update",
                                     **chart_msg,
                                 })
-                        await sub.websocket.send_json({
-                            "type": "watchlist_update",
-                            "items": watchlist_items,
-                        })
+                        if sub.watchlist_active:
+                            await sub.websocket.send_json({
+                                "type": "watchlist_update",
+                                "items": watchlist_items,
+                            })
                     except Exception:
                         dead_ids.append(cid)
 
                 for cid in dead_ids:
                     await self.unregister(cid)
 
-                # Strict 1-second (1000ms) cadence.
-                await asyncio.sleep(1.0)
+                # 1s cadence while any client tab is visible; relax to 4s when backgrounded.
+                any_visible = any(sub.tab_visible for _, sub in clients_snapshot)
+                cadence = 1.0 if any_visible else 4.0
+                self._wake_event.clear()
+                try:
+                    await asyncio.wait_for(self._wake_event.wait(), timeout=cadence)
+                except asyncio.TimeoutError:
+                    pass
         except asyncio.CancelledError:
             return
 
@@ -218,6 +250,7 @@ class PreferencesRequest(BaseModel):
     timeframe: str
     watchlist_open: bool | None = None
     volume_visible: bool | None = None
+    trade_history_visible: bool | None = None
     theme: str | None = None
     timezone: str | None = None
     custom_timezones: list[str] | None = None
@@ -421,6 +454,28 @@ async def get_bars(
         bridge.end_chart_request()
 
 
+@app.get("/api/trade-history")
+async def get_trade_history(
+    request: Request,
+    symbol: str = Query(...),
+    from_ms: int = Query(...),
+    to_ms: int = Query(...),
+    include_open: bool = Query(default=True),
+):
+    if await request.is_disconnected():
+        raise HTTPException(status_code=499, detail={"code": "CANCELLED", "message": "Client disconnected"})
+    try:
+        return await bridge.run(
+            bridge.get_trade_history_sync,
+            symbol,
+            from_ms,
+            to_ms,
+            include_open,
+        )
+    except RawChartingMT5Error as exc:
+        raise HTTPException(status_code=503, detail={"code": exc.code, "message": exc.message})
+
+
 @app.get("/api/storage/preferences")
 async def get_preferences():
     return storage.get_preferences()
@@ -433,6 +488,7 @@ async def save_preferences(req: PreferencesRequest):
         req.timeframe,
         watchlist_open=req.watchlist_open,
         volume_visible=req.volume_visible,
+        trade_history_visible=req.trade_history_visible,
         theme=req.theme,
         timezone=req.timezone,
         custom_timezones=req.custom_timezones,
@@ -788,6 +844,16 @@ async def ws_live(
                 await hub.update_client(
                     cid,
                     replay_active=bool(msg.get("active", False)),
+                )
+            elif msg_type == "watchlist":
+                await hub.update_client(
+                    cid,
+                    watchlist_active=bool(msg.get("active", True)),
+                )
+            elif msg_type == "visibility":
+                await hub.update_client(
+                    cid,
+                    tab_visible=bool(msg.get("visible", True)),
                 )
     except WebSocketDisconnect:
         pass

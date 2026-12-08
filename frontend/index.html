@@ -116,6 +116,22 @@
 
         <div class="topbar-right">
           <button
+            id="trade-history-btn"
+            type="button"
+            class="tb-btn trade-history-btn"
+            title="Show MT5 trade history (entry, exit, lots &amp; PnL) on chart"
+            aria-pressed="false"
+          >
+            <svg class="th-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+              <path d="M3 3v5h5"></path>
+              <path d="M12 7v5l3 2"></path>
+            </svg>
+            <span>Trade History</span>
+            <span id="trade-history-count" class="th-count hidden">0</span>
+          </button>
+
+          <button
             id="status-pill"
             type="button"
             class="status-pill disconnected"
@@ -159,6 +175,12 @@
         <div class="chart-stage">
           <div class="chart-viewport">
             <div id="chart-container"></div>
+
+            <!-- Subtle cold-symbol sync indicator (shown only if MT5 takes >350ms to warm up a new symbol) -->
+            <div id="chart-sync-pill" class="chart-sync-pill hidden" role="status" aria-live="polite">
+              <span class="chart-sync-spinner" aria-hidden="true"></span>
+              <span id="chart-sync-text">Syncing symbol history from MT5…</span>
+            </div>
 
             <!-- Top-Left TradingView-style Live Demo Quick Order (hidden unless Live Demo Trading is enabled) -->
             <div id="live-quick-trade" class="live-quick-trade hidden" role="group" aria-label="Live Demo Quick Order">

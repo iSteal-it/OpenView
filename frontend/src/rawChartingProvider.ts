@@ -49,25 +49,35 @@ function formatOffsetZone(offsetMs: number): string {
   return `${sign}${hh}:${mm}`;
 }
 
+const ATHENS_OFFSET_FMT = (() => {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Europe/Athens',
+      timeZoneName: 'shortOffset',
+    });
+  } catch {
+    return null;
+  }
+})();
+
 export function resolveMt5ExchangeZone(nowMs: number = Date.now()): string {
   const targetOffsetMs = latestServerOffsetMs ?? expectedNy17OffsetMs(nowMs);
   const targetLabel = formatOffsetZone(targetOffsetMs);
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Europe/Athens',
-      timeZoneName: 'shortOffset',
-    }).formatToParts(new Date(nowMs));
-    const tzName = parts.find((p) => p.type === 'timeZoneName')?.value ?? '';
-    const m = /^GMT([+-])(\d{1,2})(?::(\d{2}))?$/.exec(tzName);
-    if (m) {
-      const athensMins =
-        (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3] || 0));
-      if (athensMins === Math.round(targetOffsetMs / 60_000)) {
-        return 'Europe/Athens';
+  if (ATHENS_OFFSET_FMT) {
+    try {
+      const parts = ATHENS_OFFSET_FMT.formatToParts(new Date(nowMs));
+      const tzName = parts.find((p) => p.type === 'timeZoneName')?.value ?? '';
+      const m = /^GMT([+-])(\d{1,2})(?::(\d{2}))?$/.exec(tzName);
+      if (m) {
+        const athensMins =
+          (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3] || 0));
+        if (athensMins === Math.round(targetOffsetMs / 60_000)) {
+          return 'Europe/Athens';
+        }
       }
+    } catch {
+      // fallback to fixed offset below
     }
-  } catch {
-    // fallback to fixed offset below
   }
   return targetLabel;
 }
@@ -115,6 +125,8 @@ export class RawChartingLiveBridge {
   private currentSymbol: string;
   private currentTf: string;
   private replayActive = false;
+  private watchlistActive = true;
+  private tabVisible = true;
   private destroyed = false;
 
   private digitsBySymbol = new Map<string, number>();
@@ -153,6 +165,12 @@ export class RawChartingLiveBridge {
     ws.onopen = () => {
       if (this.replayActive) {
         this.send({ type: 'replay', active: true });
+      }
+      if (!this.watchlistActive) {
+        this.send({ type: 'watchlist', active: false });
+      }
+      if (!this.tabVisible) {
+        this.send({ type: 'visibility', visible: false });
       }
     };
 
@@ -271,6 +289,20 @@ export class RawChartingLiveBridge {
     this.send({ type: 'replay', active });
   }
 
+  setWatchlistActive(active: boolean): void {
+    const next = Boolean(active);
+    if (this.watchlistActive === next) return;
+    this.watchlistActive = next;
+    this.send({ type: 'watchlist', active: next });
+  }
+
+  setTabVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.tabVisible === next) return;
+    this.tabVisible = next;
+    this.send({ type: 'visibility', visible: next });
+  }
+
   onStatus(cb: (status: Mt5Status) => void): Unsubscribe {
     this.statusListeners.add(cb);
     return () => this.statusListeners.delete(cb);
@@ -327,7 +359,13 @@ export class RawChartingLiveBridge {
 
   setSeriesBars(symbol: string, tf: string, bars: OHLCV[]): void {
     const key = `${stripProviderPrefix(symbol)}\0${tf}`;
+    if (this.seriesBarsByMarket.has(key)) this.seriesBarsByMarket.delete(key);
     this.seriesBarsByMarket.set(key, bars);
+    while (this.seriesBarsByMarket.size > 3) {
+      const oldestKey = this.seriesBarsByMarket.keys().next().value;
+      if (oldestKey !== undefined) this.seriesBarsByMarket.delete(oldestKey);
+      else break;
+    }
     if (bars.length > 0) {
       this.latestBarByMarket.set(key, bars[bars.length - 1]);
     }
@@ -427,6 +465,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
 
 export interface RawChartingProviderOptions {
   onRangeError?: () => void;
+  onColdSyncing?: (symbol: string) => void;
 }
 
 export function createRawChartingDataProvider(
@@ -434,9 +473,11 @@ export function createRawChartingDataProvider(
   opts?: RawChartingProviderOptions,
 ): DataProvider {
   // Lightweight LRU cache for recent (symbol, tf) series so switching back is near-instant.
-  const MAX_CACHED_SERIES = 12;
-  const FIRST_PAINT_BATCH = 400;
-  const PROGRESSIVE_SETTLE_MS = 120;
+  const MAX_CACHED_SERIES = 6;
+  const MAX_CACHED_SERIES_BARS = 3000;
+  const FIRST_PAINT_BATCH = 150;
+  const PROGRESSIVE_SETTLE_MS = 60;
+  const COLD_RETRY_DELAYS_MS = [200, 350, 500, 750, 1000, 1200];
   const seriesCache = new Map<string, { bars: OHLCV[]; digits: number }>();
   let activeFetchAbort: AbortController | null = null;
 
@@ -460,12 +501,14 @@ export function createRawChartingDataProvider(
   };
 
   const cacheSeries = (key: string, bars: OHLCV[], digits: number) => {
-    if (bars.length > 0) {
+    const bounded =
+      bars.length > MAX_CACHED_SERIES_BARS ? bars.slice(-MAX_CACHED_SERIES_BARS) : bars;
+    if (bounded.length > 0) {
       const [sym, tf] = key.split('\0');
-      if (sym && tf) liveBridge.setSeriesBars(sym, tf, bars);
+      if (sym && tf) liveBridge.setSeriesBars(sym, tf, bounded);
     }
     if (seriesCache.has(key)) seriesCache.delete(key);
-    seriesCache.set(key, { bars, digits });
+    seriesCache.set(key, { bars: bounded, digits });
     while (seriesCache.size > MAX_CACHED_SERIES) {
       const oldestKey = seriesCache.keys().next().value;
       if (oldestKey !== undefined) seriesCache.delete(oldestKey);
@@ -624,13 +667,13 @@ export function createRawChartingDataProvider(
       timeframe: string,
       range: BarRange,
       onBatch: (bars: OHLCV[]) => void,
-      opts?: { signal?: AbortSignal },
+      progOpts?: { signal?: AbortSignal },
     ): Promise<OHLCV[]> {
       const clean = stripProviderPrefix(ticker);
       const count = range.limit ? Math.min(Math.max(range.limit, 100), 50000) : 2000;
       const cacheKey = `${clean}\0${timeframe}`;
       const cached = seriesCache.get(cacheKey);
-      const { controller, cleanup } = beginPrimaryAbortController(opts?.signal);
+      const { controller, cleanup } = beginPrimaryAbortController(progOpts?.signal);
       const signal = controller.signal;
 
       try {
@@ -643,44 +686,85 @@ export function createRawChartingDataProvider(
         }
 
         const firstCount = Math.min(count, FIRST_PAINT_BATCH);
-        const firstRes = await api.getBars(clean, timeframe, firstCount, undefined, signal);
-        liveBridge.setDigits(clean, firstRes.digits);
-        const firstBars = dedupSortBars(firstRes.bars);
-        if (signal.aborted || firstBars.length === 0) {
+        const minPaintBars = Math.min(firstCount, 20);
+        let firstRes: BarsResponse | null = null;
+        let firstBars: OHLCV[] = [];
+        let lastErr: unknown = null;
+
+        for (let attempt = 0; attempt <= COLD_RETRY_DELAYS_MS.length; attempt++) {
+          if (signal.aborted) return [];
+          try {
+            const candidate = await api.getBars(clean, timeframe, firstCount, undefined, signal);
+            if (signal.aborted) return [];
+            liveBridge.setDigits(clean, candidate.digits);
+            const sorted = dedupSortBars(candidate.bars);
+            firstRes = candidate;
+            firstBars = sorted;
+            lastErr = null;
+            if (sorted.length >= minPaintBars || attempt === COLD_RETRY_DELAYS_MS.length) {
+              break;
+            }
+          } catch (err: any) {
+            if (signal.aborted) return [];
+            const msg = String(err?.message || '');
+            if (/not running|not logged in|does not exist|disconnected|unreachable/i.test(msg)) {
+              throw err;
+            }
+            lastErr = err;
+            if (attempt === COLD_RETRY_DELAYS_MS.length) {
+              throw err;
+            }
+          }
+
+          if (attempt === 0) {
+            opts?.onColdSyncing?.(clean);
+          }
+          const ok = await abortableDelay(COLD_RETRY_DELAYS_MS[attempt], signal);
+          if (!ok) return [];
+        }
+
+        if (signal.aborted || !firstRes || firstBars.length === 0) {
+          if (lastErr) throw lastErr;
           return firstBars;
         }
 
-        // Paint recent candles immediately so switching never stalls on loading dots.
-        liveBridge.setSeriesBars(clean, timeframe, firstBars);
+        // Paint recent candles immediately so switching never stalls on a blank screen.
+        const initialMerged = dedupSortBars([...(cached?.bars ?? []), ...firstBars]);
+        cacheSeries(cacheKey, initialMerged, firstRes.digits);
         onBatch(firstBars);
 
-        if (firstBars.length >= count || firstBars.length < firstCount - 5) {
-          const allMerged = dedupSortBars([...(cached?.bars ?? []), ...firstBars]);
-          if (allMerged.length > 0) cacheSeries(cacheKey, allMerged, firstRes.digits);
-          return allMerged.slice(-count);
+        if (firstBars.length >= count) {
+          return initialMerged.slice(-count);
         }
 
         // Short settle pause lets rapid timeframe clicks skip deep history downloads.
-        const stillActive = await abortableDelay(PROGRESSIVE_SETTLE_MS, signal);
+        const settleMs = firstBars.length < firstCount - 5 ? 280 : PROGRESSIVE_SETTLE_MS;
+        const stillActive = await abortableDelay(settleMs, signal);
         if (!stillActive) {
           return [];
         }
 
-        const fullRes = await api.getBars(
-          clean,
-          timeframe,
-          count,
-          undefined,
-          signal,
-        );
-        if (signal.aborted) {
-          return [];
+        try {
+          const fullRes = await api.getBars(
+            clean,
+            timeframe,
+            count,
+            undefined,
+            signal,
+          );
+          if (signal.aborted) {
+            return [];
+          }
+          const combined = dedupSortBars([...(cached?.bars ?? []), ...firstBars, ...fullRes.bars]);
+          if (combined.length > 0) {
+            cacheSeries(cacheKey, combined, fullRes.digits);
+          }
+          return combined.slice(-count);
+        } catch (fullErr) {
+          if (signal.aborted) return [];
+          // First batch already painted; keep the chart visible instead of wiping it to blank.
+          return initialMerged.slice(-count);
         }
-        const combined = dedupSortBars([...(cached?.bars ?? []), ...fullRes.bars]);
-        if (combined.length > 0) {
-          cacheSeries(cacheKey, combined, fullRes.digits);
-        }
-        return combined.slice(-count);
       } catch (err) {
         if (signal.aborted) {
           return [];

@@ -307,6 +307,32 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
   let pendingSnapshotDataUrl: string | null = null;
   let busy = false;
   let activeAbort: AbortController | null = null;
+  let hydrated = false;
+  let hydratePromise: Promise<void> | null = null;
+
+  function ensureHydrated(): Promise<void> {
+    if (hydrated) return Promise.resolve();
+    if (!hydratePromise) {
+      hydratePromise = Promise.all([api.getAISettings(), api.getSkills()])
+        .then(([loadedSettings, loadedSkills]) => {
+          settings = loadedSettings;
+          savedSkills = loadedSkills.skills;
+          hydrated = true;
+          syncSettingsUI();
+          renderSkillsStrip();
+          if (!ui.skillsModal.classList.contains('hidden')) {
+            renderSavedSkillsList();
+          }
+        })
+        .catch(() => {
+          hydrated = true;
+        })
+        .finally(() => {
+          hydratePromise = null;
+        });
+    }
+    return hydratePromise;
+  }
 
   function selectedModelId(): string {
     if (ui.modelSelect.value === '__custom__') {
@@ -321,6 +347,9 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
 
   function setPanelOpen(open: boolean, persist = true): void {
     ui.panel.classList.toggle('hidden', !open);
+    if (open) {
+      void ensureHydrated();
+    }
     if (persist && settings) {
       settings.panel_open = open;
       void api.saveAISettings({ panel_open: open }).catch(() => null);
@@ -1312,6 +1341,7 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
   }
 
   function openSkillsModal(skillToEdit: SavedSkill | null = null): void {
+    void ensureHydrated();
     ui.skillsModal.classList.remove('hidden');
     loadSkillEditor(skillToEdit);
   }
@@ -1432,11 +1462,11 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
     showAppToast('Chart snapshot attached', 'success');
   });
 
-  function openAndPrompt(payload: {
+  async function openAndPrompt(payload: {
     prompt: string;
     imageDataUrl?: string | null;
     autoSend?: boolean;
-  }): void {
+  }): Promise<void> {
     if (deps.onRequestOpen) {
       deps.onRequestOpen();
     } else {
@@ -1448,6 +1478,7 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
       ui.snapshotPreview.classList.remove('hidden');
     }
     ui.promptInput.value = payload.prompt;
+    await ensureHydrated();
     if (payload.autoSend !== false && !busy && settings?.has_api_key) {
       void handleSendOrStop();
     } else {
@@ -1483,16 +1514,11 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
     if (e.key === 'Escape') closeSkillsModal();
   });
 
-  // Initial state hydration (visibility controlled by right dock controller)
+  // Defer AI settings + skills hydration until Gemini panel or Skills modal is opened.
   renderEmptyStateIfNeeded();
-  void Promise.all([api.getAISettings(), api.getSkills()])
-    .then(([loadedSettings, loadedSkills]) => {
-      settings = loadedSettings;
-      savedSkills = loadedSkills.skills;
-      syncSettingsUI();
-      renderSkillsStrip();
-    })
-    .catch(() => null);
+  if (!ui.panel.classList.contains('hidden')) {
+    void ensureHydrated();
+  }
 
   return { setOpen: setPanelOpen, openAndPrompt };
 }

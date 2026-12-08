@@ -110,6 +110,7 @@ def get_preferences() -> dict[str, Any]:
                 "timeframe": "1h",
                 "watchlist_open": True,
                 "volume_visible": True,
+                "trade_history_visible": False,
                 "theme": "light",
                 "timezone": None,
                 "custom_timezones": [],
@@ -123,6 +124,7 @@ def get_preferences() -> dict[str, Any]:
             "timeframe": str(data.get("timeframe") or "1h"),
             "watchlist_open": bool(data.get("watchlist_open", True)),
             "volume_visible": bool(data.get("volume_visible", True)),
+            "trade_history_visible": bool(data.get("trade_history_visible", False)),
             "theme": _normalize_theme(data.get("theme")),
             "timezone": _sanitize_timezone(data.get("timezone")),
             "custom_timezones": _sanitize_custom_timezones(data.get("custom_timezones")),
@@ -136,6 +138,7 @@ def save_preferences(
     timeframe: str,
     watchlist_open: bool | None = None,
     volume_visible: bool | None = None,
+    trade_history_visible: bool | None = None,
     theme: str | None = None,
     timezone: str | None = None,
     custom_timezones: list[str] | None = None,
@@ -160,6 +163,11 @@ def save_preferences(
             "timeframe": timeframe,
             "watchlist_open": current["watchlist_open"] if watchlist_open is None else bool(watchlist_open),
             "volume_visible": current["volume_visible"] if volume_visible is None else bool(volume_visible),
+            "trade_history_visible": (
+                current["trade_history_visible"]
+                if trade_history_visible is None
+                else bool(trade_history_visible)
+            ),
             "theme": current["theme"] if theme is None else _normalize_theme(theme),
             "timezone": sanitized_tz,
             "custom_timezones": sanitized_custom_tzs,

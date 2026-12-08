@@ -13,7 +13,34 @@ import psutil
 
 import storage
 
-MT5_EXE_NAMES = {"terminal64.exe", "terminal.exe"}
+# MT4 uses 32-bit terminal.exe and does not support the MetaTrader5 Python IPC bridge.
+MT5_EXE_NAMES = {"terminal64.exe"}
+
+
+def _is_supported_mt5_exe(path: str | None) -> bool:
+    if not path:
+        return False
+    return os.path.basename(path.strip()).lower() in MT5_EXE_NAMES
+
+
+def _get_valid_default_terminal(settings: dict[str, Any]) -> tuple[str | None, str | None]:
+    raw_default_norm = settings.get("default_terminal_path")
+    if not _is_supported_mt5_exe(raw_default_norm):
+        return None, None
+    default_display = settings.get("default_terminal_display_path") or raw_default_norm
+    return raw_default_norm, default_display
+
+
+def _validate_terminal_path(terminal_path: str) -> tuple[str, str]:
+    raw_path = str(terminal_path or "").strip()
+    if not raw_path:
+        raise RawChartingMT5Error("INVALID_TERMINAL", "Terminal path is required.")
+    if not _is_supported_mt5_exe(raw_path):
+        raise RawChartingMT5Error(
+            "INVALID_TERMINAL",
+            "Only MetaTrader 5 (terminal64.exe) terminals are supported.",
+        )
+    return raw_path, os.path.normcase(os.path.abspath(raw_path))
 
 TIMEFRAME_MAP: dict[str, int] = {
     "1m": mt5.TIMEFRAME_M1,
@@ -30,6 +57,19 @@ ACCOUNT_MODE_MAP: dict[int, str] = {
     0: "Demo",
     1: "Contest",
     2: "Real",
+}
+
+DEAL_REASON_MAP: dict[int, str] = {
+    0: "Client",
+    1: "Mobile",
+    2: "Web",
+    3: "Expert",
+    4: "SL",
+    5: "TP",
+    6: "Stop Out",
+    7: "Rollover",
+    8: "Variation Margin",
+    9: "Split",
 }
 
 
@@ -166,6 +206,7 @@ class RawChartingMT5Bridge:
         self._current_server: str = ""
         self._detected_offset_ms: int | None = None
         self._chart_requests_pending = 0
+        self._last_chart_request_end_mono = 0.0
         self._primary_bars_seq = 0
         self._server_mono_offset_ms: float | None = None
         self._last_tick_ms: int = 0
@@ -180,9 +221,14 @@ class RawChartingMT5Bridge:
 
     def end_chart_request(self) -> None:
         self._chart_requests_pending = max(0, self._chart_requests_pending - 1)
+        if self._chart_requests_pending == 0:
+            self._last_chart_request_end_mono = time.monotonic()
 
     def has_pending_chart_requests(self) -> bool:
-        return self._chart_requests_pending > 0
+        if self._chart_requests_pending > 0:
+            return True
+        # Hold off background watchlist polling briefly between progressive first-paint and full batch.
+        return (time.monotonic() - self._last_chart_request_end_mono) < 0.35
 
     def next_primary_bars_seq(self) -> int:
         self._primary_bars_seq += 1
@@ -282,7 +328,7 @@ class RawChartingMT5Bridge:
         running = self._scan_running_mt5_terminals()
         running_by_norm = {r["norm_path"]: r for r in running}
         settings = storage.get_terminal_settings()
-        default_norm = settings.get("default_terminal_path")
+        default_norm, _ = _get_valid_default_terminal(settings)
         known = settings.get("known_terminals") or {}
 
         if self.terminal_path_norm:
@@ -374,11 +420,12 @@ class RawChartingMT5Bridge:
                     "account_currency": account_currency,
                 },
             )
-            if not settings.get("default_terminal_path"):
+            valid_default_norm, _ = _get_valid_default_terminal(settings)
+            if not valid_default_norm:
                 storage.save_terminal_settings(default_terminal_path=self.terminal_path)
                 settings = storage.get_terminal_settings()
 
-        default_display = settings.get("default_terminal_display_path") or settings.get("default_terminal_path")
+        _, default_display = _get_valid_default_terminal(settings)
         return {
             "connected": True,
             "status": "connected",
@@ -562,7 +609,7 @@ class RawChartingMT5Bridge:
             return status
         except RawChartingMT5Error as exc:
             settings = storage.get_terminal_settings()
-            default_display = settings.get("default_terminal_display_path") or settings.get("default_terminal_path")
+            _, default_display = _get_valid_default_terminal(settings)
             return {
                 "connected": False,
                 "status": exc.code.lower(),
@@ -594,8 +641,7 @@ class RawChartingMT5Bridge:
                 pass
 
         settings = storage.get_terminal_settings()
-        default_norm = settings.get("default_terminal_path")
-        default_display = settings.get("default_terminal_display_path") or default_norm
+        default_norm, default_display = _get_valid_default_terminal(settings)
         known = settings.get("known_terminals") or {}
 
         terminals: list[dict[str, Any]] = []
@@ -664,10 +710,7 @@ class RawChartingMT5Bridge:
         }
 
     def switch_terminal_sync(self, terminal_path: str, *, make_default: bool = False) -> dict[str, Any]:
-        raw_path = str(terminal_path or "").strip()
-        if not raw_path:
-            raise RawChartingMT5Error("INVALID_TERMINAL", "Terminal path is required.")
-        norm = os.path.normcase(os.path.abspath(raw_path))
+        raw_path, norm = _validate_terminal_path(terminal_path)
         running = self._scan_running_mt5_terminals()
         match = next((r for r in running if r["norm_path"] == norm), None)
         if match is None:
@@ -702,10 +745,7 @@ class RawChartingMT5Bridge:
         }
 
     def set_default_terminal_sync(self, terminal_path: str) -> dict[str, Any]:
-        raw_path = str(terminal_path or "").strip()
-        if not raw_path:
-            raise RawChartingMT5Error("INVALID_TERMINAL", "Terminal path is required.")
-        norm = os.path.normcase(os.path.abspath(raw_path))
+        raw_path, norm = _validate_terminal_path(terminal_path)
         running = self._scan_running_mt5_terminals()
         match = next((r for r in running if r["norm_path"] == norm), None)
         resolved = match["path"] if match else os.path.abspath(raw_path)
@@ -957,11 +997,37 @@ class RawChartingMT5Bridge:
         is_intraday = _is_intraday_tf(tf)
 
         if to_ms is not None:
-            query_ms = self._utc_ms_to_server_ms(int(to_ms)) if is_intraday else int(to_ms)
+            tf_val = TIMEFRAME_MAP[tf]
+            target_to_ms = int(to_ms)
+            query_ms = self._utc_ms_to_server_ms(target_to_ms) if is_intraday else target_to_ms
             dt = datetime.fromtimestamp(query_ms / 1000.0, tz=timezone.utc)
-            rates = mt5.copy_rates_from(actual_symbol, TIMEFRAME_MAP[tf], dt, safe_count)
-            if rates is None:
-                # Reached MT5 history genesis before `to_ms` (or no older bars).
+
+            def _has_older_rate(cand: Any) -> bool:
+                if cand is None or len(cand) == 0:
+                    return False
+                return any(
+                    (
+                        self._server_ms_to_utc_ms(int(r["time"]) * 1000)
+                        if is_intraday
+                        else int(r["time"]) * 1000
+                    )
+                    < target_to_ms
+                    for r in cand
+                )
+
+            rates = mt5.copy_rates_from(actual_symbol, tf_val, dt, safe_count)
+            # Cold historical scroll-back beyond MT5's local disk cache triggers an async server download;
+            # briefly retry when MT5 returns None/empty or only the boundary bar at `to_ms`.
+            if not _has_older_rate(rates):
+                for _ in range(4):
+                    time.sleep(0.15)
+                    candidate = mt5.copy_rates_from(actual_symbol, tf_val, dt, safe_count)
+                    if candidate is not None and len(candidate) > 0:
+                        rates = candidate
+                        if _has_older_rate(candidate):
+                            break
+            if rates is None or len(rates) == 0:
+                # Reached MT5 history genesis before `to_ms` (or MT5 is still syncing older history).
                 return {
                     "symbol": symbol,
                     "resolved_symbol": actual_symbol,
@@ -970,7 +1036,23 @@ class RawChartingMT5Bridge:
                     "bars": [],
                 }
         else:
-            rates = mt5.copy_rates_from_pos(actual_symbol, TIMEFRAME_MAP[tf], 0, safe_count)
+            tf_val = TIMEFRAME_MAP[tf]
+            rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, safe_count)
+            # Cold symbols just added to Market Watch often need a short beat for MT5 to sync initial bars.
+            if rates is None or len(rates) == 0:
+                probe_count = min(safe_count, 150)
+                for attempt in range(5):
+                    if primary_seq is not None and primary_seq != self._primary_bars_seq:
+                        raise RawChartingMT5Error("SUPERSEDED", "Superseded by newer chart request.")
+                    time.sleep(0.12)
+                    rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, safe_count)
+                    if rates is not None and len(rates) > 0:
+                        break
+                    if probe_count < safe_count and attempt >= 2:
+                        probe_rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, probe_count)
+                        if probe_rates is not None and len(probe_rates) > 0:
+                            rates = probe_rates
+                            break
             if rates is None:
                 err = mt5.last_error()
                 raise RawChartingMT5Error("RATES_UNAVAILABLE", f"Failed to fetch bars for {actual_symbol} ({tf}): {err}")
@@ -999,7 +1081,7 @@ class RawChartingMT5Bridge:
     def _get_daily_fallback_sync(self, actual_symbol: str) -> dict[str, Any]:
         now_mono = time.monotonic()
         cached = self._d1_cache.get(actual_symbol)
-        if cached is not None and (now_mono - cached[0]) < 2.0:
+        if cached is not None and (now_mono - cached[0]) < 30.0:
             return cached[1]
 
         out: dict[str, Any] = {}
@@ -1022,6 +1104,9 @@ class RawChartingMT5Bridge:
         except Exception:
             out = {}
 
+        if len(self._d1_cache) >= 128 and actual_symbol not in self._d1_cache:
+            oldest_key = min(self._d1_cache.items(), key=lambda kv: kv[1][0])[0]
+            self._d1_cache.pop(oldest_key, None)
         self._d1_cache[actual_symbol] = (now_mono, out)
         return out
 
@@ -1259,6 +1344,423 @@ class RawChartingMT5Bridge:
             "status": status,
             "chart_updates": chart_updates,
             "watchlist_items": watchlist_items,
+        }
+
+    @staticmethod
+    def _extract_deal_ms(obj: Any) -> int:
+        if obj is None:
+            return 0
+        msc = int(getattr(obj, "time_msc", 0) or 0)
+        if msc > 0:
+            return msc
+        sec = int(getattr(obj, "time", 0) or 0)
+        return sec * 1000 if sec > 0 else 0
+
+    @staticmethod
+    def _is_trade_deal(deal: Any) -> bool:
+        d_type = int(getattr(deal, "type", -1))
+        d_entry = int(getattr(deal, "entry", -1))
+        return d_type in (mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL) and d_entry in (
+            mt5.DEAL_ENTRY_IN,
+            mt5.DEAL_ENTRY_OUT,
+            mt5.DEAL_ENTRY_INOUT,
+            mt5.DEAL_ENTRY_OUT_BY,
+        )
+
+    @staticmethod
+    def _build_closed_trade_record(
+        *,
+        deal: Any,
+        actual_symbol: str,
+        side: str,
+        lots: float,
+        open_time: int,
+        open_price: float,
+        close_time: int,
+        close_price: float,
+        profit: float,
+        commission: float,
+        swap: float,
+        fee: float,
+        reason: str,
+        comment: str,
+    ) -> dict[str, Any]:
+        d_ticket = int(getattr(deal, "ticket", 0) or 0)
+        d_order = int(getattr(deal, "order", 0) or 0)
+        d_pos_id = int(getattr(deal, "position_id", 0) or 0)
+        return {
+            "id": f"deal-{d_ticket}",
+            "position_id": d_pos_id,
+            "deal_ticket": d_ticket,
+            "order_ticket": d_order,
+            "symbol": str(getattr(deal, "symbol", "") or actual_symbol),
+            "side": side,
+            "lots": round(lots, 4),
+            "open_time": open_time,
+            "open_price": float(open_price),
+            "close_time": close_time,
+            "close_price": float(close_price),
+            "profit": round(profit, 2),
+            "commission": round(commission, 2),
+            "swap": round(swap, 2),
+            "fee": round(fee, 2),
+            "net_pnl": round(profit + commission + swap + fee, 2),
+            "reason": reason,
+            "comment": comment,
+        }
+
+    def _reconstruct_trades_for_position(
+        self,
+        pos_deals: list[Any],
+        open_pos: Any | None,
+        actual_symbol: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        closed_trades: list[dict[str, Any]] = []
+        open_side: str | None = None
+        open_vol = 0.0
+        weighted_open_price = 0.0
+        open_time_ms = 0
+        entry_comm_rem = 0.0
+        entry_fee_rem = 0.0
+        entry_swap_rem = 0.0
+
+        ordered = sorted(
+            pos_deals,
+            key=lambda d: (self._extract_deal_ms(d), int(getattr(d, "ticket", 0) or 0)),
+        )
+
+        for d in ordered:
+            d_type = int(getattr(d, "type", -1))
+            d_entry = int(getattr(d, "entry", -1))
+            d_vol = float(getattr(d, "volume", 0.0) or 0.0)
+            d_price = float(getattr(d, "price", 0.0) or 0.0)
+            d_profit = float(getattr(d, "profit", 0.0) or 0.0)
+            d_comm = float(getattr(d, "commission", 0.0) or 0.0)
+            d_swap = float(getattr(d, "swap", 0.0) or 0.0)
+            d_fee = float(getattr(d, "fee", 0.0) or 0.0)
+            d_utc_ms = self._server_ms_to_utc_ms(self._extract_deal_ms(d))
+            d_side = "BUY" if d_type == mt5.DEAL_TYPE_BUY else "SELL"
+            d_reason = DEAL_REASON_MAP.get(int(getattr(d, "reason", -1)), "Trade")
+            d_comment = str(getattr(d, "comment", "") or "").strip()
+
+            if d_entry == mt5.DEAL_ENTRY_IN:
+                if open_vol <= 1e-9 or open_side is None:
+                    open_side = d_side
+                    open_vol = d_vol
+                    weighted_open_price = d_price
+                    open_time_ms = d_utc_ms
+                    entry_comm_rem = d_comm
+                    entry_fee_rem = d_fee
+                    entry_swap_rem = d_swap
+                else:
+                    new_vol = open_vol + d_vol
+                    if new_vol > 1e-9:
+                        weighted_open_price = (
+                            (weighted_open_price * open_vol) + (d_price * d_vol)
+                        ) / new_vol
+                    open_vol = new_vol
+                    entry_comm_rem += d_comm
+                    entry_fee_rem += d_fee
+                    entry_swap_rem += d_swap
+                continue
+
+            if d_entry in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_OUT_BY):
+                if open_vol > 1e-9 and open_side is not None:
+                    closed_vol = min(open_vol, d_vol) if d_vol > 0 else open_vol
+                    frac = max(0.0, min(1.0, closed_vol / open_vol)) if open_vol > 1e-9 else 1.0
+                    alloc_comm = entry_comm_rem * frac
+                    alloc_fee = entry_fee_rem * frac
+                    alloc_swap = entry_swap_rem * frac
+                    entry_comm_rem -= alloc_comm
+                    entry_fee_rem -= alloc_fee
+                    entry_swap_rem -= alloc_swap
+                    open_vol = max(0.0, open_vol - closed_vol)
+                    trade_side = open_side
+                    trade_open_price = weighted_open_price
+                    trade_open_time = open_time_ms
+                    if open_vol <= 1e-9:
+                        open_vol = 0.0
+                        open_side = None
+                else:
+                    closed_vol = d_vol
+                    trade_side = "SELL" if d_side == "BUY" else "BUY"
+                    trade_open_price = d_price
+                    trade_open_time = d_utc_ms
+                    alloc_comm = 0.0
+                    alloc_fee = 0.0
+                    alloc_swap = 0.0
+
+                closed_trades.append(
+                    self._build_closed_trade_record(
+                        deal=d,
+                        actual_symbol=actual_symbol,
+                        side=trade_side,
+                        lots=closed_vol,
+                        open_time=trade_open_time,
+                        open_price=trade_open_price,
+                        close_time=d_utc_ms,
+                        close_price=d_price,
+                        profit=d_profit,
+                        commission=alloc_comm + d_comm,
+                        swap=alloc_swap + d_swap,
+                        fee=alloc_fee + d_fee,
+                        reason=d_reason,
+                        comment=d_comment,
+                    )
+                )
+                continue
+
+            if d_entry == mt5.DEAL_ENTRY_INOUT:
+                closed_vol = open_vol if open_vol > 1e-9 else d_vol
+                close_share = (
+                    max(0.0, min(1.0, closed_vol / d_vol))
+                    if d_vol > 1e-9 and open_vol > 1e-9
+                    else 1.0
+                )
+                out_comm = d_comm * close_share
+                out_fee = d_fee * close_share
+                in_comm = d_comm - out_comm
+                in_fee = d_fee - out_fee
+
+                trade_side = open_side if open_side is not None else ("SELL" if d_side == "BUY" else "BUY")
+                trade_open_price = weighted_open_price if open_vol > 1e-9 else d_price
+                trade_open_time = open_time_ms if open_vol > 1e-9 else d_utc_ms
+
+                closed_trades.append(
+                    self._build_closed_trade_record(
+                        deal=d,
+                        actual_symbol=actual_symbol,
+                        side=trade_side,
+                        lots=closed_vol,
+                        open_time=trade_open_time,
+                        open_price=trade_open_price,
+                        close_time=d_utc_ms,
+                        close_price=d_price,
+                        profit=d_profit,
+                        commission=entry_comm_rem + out_comm,
+                        swap=entry_swap_rem + d_swap,
+                        fee=entry_fee_rem + out_fee,
+                        reason=d_reason,
+                        comment=d_comment,
+                    )
+                )
+
+                rem_vol = max(0.0, d_vol - closed_vol)
+                if rem_vol > 1e-9:
+                    open_side = d_side
+                    open_vol = rem_vol
+                    weighted_open_price = d_price
+                    open_time_ms = d_utc_ms
+                    entry_comm_rem = in_comm
+                    entry_fee_rem = in_fee
+                    entry_swap_rem = 0.0
+                else:
+                    open_side = None
+                    open_vol = 0.0
+                    weighted_open_price = 0.0
+                    open_time_ms = 0
+                    entry_comm_rem = 0.0
+                    entry_fee_rem = 0.0
+                    entry_swap_rem = 0.0
+
+        open_record: dict[str, Any] | None = None
+        if open_pos is not None:
+            pos_ticket = int(getattr(open_pos, "ticket", 0) or 0)
+            pos_id = int(getattr(open_pos, "identifier", 0) or pos_ticket)
+            pos_type = int(getattr(open_pos, "type", 0))
+            pos_side = "BUY" if pos_type == mt5.POSITION_TYPE_BUY else "SELL"
+            pos_vol = float(getattr(open_pos, "volume", 0.0) or 0.0)
+            pos_open_price = float(getattr(open_pos, "price_open", 0.0) or 0.0)
+            pos_curr_price = float(getattr(open_pos, "price_current", 0.0) or 0.0)
+            pos_sl_raw = float(getattr(open_pos, "sl", 0.0) or 0.0)
+            pos_tp_raw = float(getattr(open_pos, "tp", 0.0) or 0.0)
+            pos_profit = float(getattr(open_pos, "profit", 0.0) or 0.0)
+            pos_swap = float(getattr(open_pos, "swap", 0.0) or 0.0)
+            pos_comm = round(entry_comm_rem, 2)
+            pos_fee = round(entry_fee_rem, 2)
+            pos_open_time = self._server_ms_to_utc_ms(self._extract_deal_ms(open_pos))
+            if open_time_ms > 0 and (pos_open_time <= 0 or open_time_ms < pos_open_time):
+                pos_open_time = open_time_ms
+
+            open_record = {
+                "id": f"pos-{pos_id}",
+                "position_id": pos_id,
+                "ticket": pos_ticket,
+                "symbol": str(getattr(open_pos, "symbol", "") or actual_symbol),
+                "side": pos_side,
+                "lots": round(pos_vol, 4),
+                "open_time": pos_open_time,
+                "open_price": pos_open_price,
+                "current_price": pos_curr_price,
+                "sl": pos_sl_raw if pos_sl_raw > 0 else None,
+                "tp": pos_tp_raw if pos_tp_raw > 0 else None,
+                "profit": round(pos_profit, 2),
+                "commission": pos_comm,
+                "swap": round(pos_swap, 2),
+                "fee": pos_fee,
+                "net_pnl": round(pos_profit + pos_swap + entry_comm_rem + entry_fee_rem, 2),
+                "reason": DEAL_REASON_MAP.get(int(getattr(open_pos, "reason", -1)), "Trade"),
+                "comment": str(getattr(open_pos, "comment", "") or "").strip(),
+            }
+
+        return closed_trades, open_record
+
+    def get_trade_history_sync(
+        self,
+        symbol: str,
+        from_ms: int,
+        to_ms: int,
+        include_open: bool = True,
+    ) -> dict[str, Any]:
+        status = self._ensure_connected_sync()
+        if self._detected_offset_ms is None:
+            self._update_server_clock_sync(allow_probe=True)
+
+        info = self._find_broker_symbol_sync(symbol)
+        actual_symbol = info.name if info is not None else symbol.strip()
+        digits = int(getattr(info, "digits", 5) or 5) if info is not None else 5
+        account_currency = str(status.get("account_currency") or "USD").strip().upper() or "USD"
+
+        if not actual_symbol:
+            return {
+                "symbol": symbol,
+                "resolved_symbol": "",
+                "digits": digits,
+                "account_currency": account_currency,
+                "account_login": status.get("account_login"),
+                "server": status.get("server"),
+                "from_ms": int(from_ms),
+                "to_ms": int(to_ms),
+                "closed_trades": [],
+                "open_positions": [],
+            }
+
+        safe_from_ms = int(min(from_ms, to_ms))
+        safe_to_ms = int(max(from_ms, to_ms))
+        srv_from_ms = self._utc_ms_to_server_ms(safe_from_ms)
+        srv_to_ms = self._utc_ms_to_server_ms(safe_to_ms)
+        # Pad by +-4h across UTC and server time so MT5 builds interpreting bounds in either clock never clip edge deals.
+        query_from_ms = min(safe_from_ms, srv_from_ms) - 4 * 3_600_000
+        query_to_ms = max(safe_to_ms, srv_to_ms) + 4 * 3_600_000
+        dt_from = datetime.fromtimestamp(max(0, query_from_ms) / 1000.0, tz=timezone.utc)
+        dt_to = datetime.fromtimestamp(max(0, query_to_ms) / 1000.0, tz=timezone.utc)
+
+        use_group = not any(ch in actual_symbol for ch in ("*", ",", "!"))
+        if use_group:
+            raw_deals = mt5.history_deals_get(dt_from, dt_to, group=actual_symbol)
+        else:
+            raw_deals = mt5.history_deals_get(dt_from, dt_to)
+
+        if raw_deals is None:
+            if mt5.terminal_info() is None:
+                self._force_shutdown()
+                raise RawChartingMT5Error(
+                    "TERMINAL_INFO_UNAVAILABLE",
+                    "MT5 terminal connection lost while loading trade history.",
+                )
+            raw_deals = ()
+
+        raw_positions = (
+            mt5.positions_get(symbol=actual_symbol)
+            if include_open
+            else ()
+        )
+        if raw_positions is None:
+            raw_positions = ()
+
+        actual_upper = actual_symbol.upper()
+        open_by_pos_id: dict[int, Any] = {}
+        for pos in raw_positions:
+            p_sym = str(getattr(pos, "symbol", "") or "").strip()
+            if p_sym.upper() != actual_upper:
+                continue
+            pid = int(getattr(pos, "identifier", 0) or getattr(pos, "ticket", 0) or 0)
+            if pid > 0:
+                open_by_pos_id[pid] = pos
+
+        deals_by_pos: dict[int, list[Any]] = {}
+        standalone_deals: list[Any] = []
+        for d in raw_deals:
+            if str(getattr(d, "symbol", "") or "").strip().upper() != actual_upper:
+                continue
+            if not self._is_trade_deal(d):
+                continue
+            pid = int(getattr(d, "position_id", 0) or 0)
+            if pid > 0:
+                deals_by_pos.setdefault(pid, []).append(d)
+            else:
+                standalone_deals.append(d)
+
+        # Resolve boundary positions (e.g. opened before from_ms and closed inside window,
+        # or opened inside window and closed after to_ms, plus open positions for entry commission).
+        boundary_pos_ids: list[int] = []
+        for pid, p_deals in deals_by_pos.items():
+            entries = {int(getattr(d, "entry", -1)) for d in p_deals}
+            has_in = mt5.DEAL_ENTRY_IN in entries or mt5.DEAL_ENTRY_INOUT in entries
+            has_out = (
+                mt5.DEAL_ENTRY_OUT in entries
+                or mt5.DEAL_ENTRY_OUT_BY in entries
+                or mt5.DEAL_ENTRY_INOUT in entries
+            )
+            if not has_in or (not has_out and pid not in open_by_pos_id):
+                boundary_pos_ids.append(pid)
+
+        for pid in open_by_pos_id:
+            if pid not in deals_by_pos:
+                boundary_pos_ids.append(pid)
+
+        for pid in boundary_pos_ids[:200]:
+            full_deals = mt5.history_deals_get(position=pid)
+            if full_deals:
+                matched = [
+                    d
+                    for d in full_deals
+                    if str(getattr(d, "symbol", "") or "").strip().upper() == actual_upper
+                    and self._is_trade_deal(d)
+                ]
+                if matched:
+                    deals_by_pos[pid] = matched
+
+        closed_trades: list[dict[str, Any]] = []
+        open_positions: list[dict[str, Any]] = []
+
+        for pid, p_deals in deals_by_pos.items():
+            open_pos = open_by_pos_id.pop(pid, None)
+            pos_closed, pos_open = self._reconstruct_trades_for_position(p_deals, open_pos, actual_symbol)
+            closed_trades.extend(pos_closed)
+            if pos_open is not None:
+                open_positions.append(pos_open)
+
+        for pid, open_pos in open_by_pos_id.items():
+            _, pos_open = self._reconstruct_trades_for_position([], open_pos, actual_symbol)
+            if pos_open is not None:
+                open_positions.append(pos_open)
+
+        for d in standalone_deals:
+            pos_closed, _ = self._reconstruct_trades_for_position([d], None, actual_symbol)
+            closed_trades.extend(pos_closed)
+
+        closed_trades = [
+            t
+            for t in closed_trades
+            if (safe_from_ms <= t["close_time"] <= safe_to_ms)
+            or (safe_from_ms <= t["open_time"] <= safe_to_ms)
+        ]
+
+        closed_trades.sort(key=lambda t: (t["close_time"], t["open_time"], t["deal_ticket"]))
+        open_positions.sort(key=lambda p: (p["open_time"], p["ticket"]))
+
+        return {
+            "symbol": symbol,
+            "resolved_symbol": actual_symbol,
+            "digits": digits,
+            "account_currency": account_currency,
+            "account_login": status.get("account_login"),
+            "server": status.get("server"),
+            "from_ms": safe_from_ms,
+            "to_ms": safe_to_ms,
+            "closed_trades": closed_trades,
+            "open_positions": open_positions,
         }
 
     def shutdown_sync(self) -> None:

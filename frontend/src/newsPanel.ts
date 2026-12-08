@@ -145,6 +145,10 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
   let loading = false;
   let fetchAbort: AbortController | null = null;
   let fetchSeq = 0;
+  let isOpen = !ui.panel.classList.contains('hidden');
+  let hydrated = false;
+  let hydratePromise: Promise<void> | null = null;
+  let dirty = true;
 
   let activeDetail: NewsArticleDetail | null = null;
   let lightboxCharts: NewsChartImage[] = [];
@@ -182,11 +186,50 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     ui.countBadge.classList.toggle('hidden', count <= 0);
   }
 
+  function ensureHydratedAndLoad(forceRefresh = false): Promise<void> {
+    if (hydrated) {
+      if (forceRefresh || dirty || items.length === 0) {
+        return loadNews(forceRefresh);
+      }
+      return Promise.resolve();
+    }
+    if (!hydratePromise) {
+      hydratePromise = api
+        .getNewsSources()
+        .then((loaded) => {
+          settings = loaded;
+          activeHours = loaded.default_hours || 24;
+          pairOnly = loaded.pair_only !== false;
+          activeCategory = loaded.category || 'all';
+          hydrated = true;
+          syncToolbarUI();
+        })
+        .catch(() => {
+          hydrated = true;
+        })
+        .finally(() => {
+          hydratePromise = null;
+        });
+    }
+    return hydratePromise.then(() => {
+      if (isOpen || forceRefresh) {
+        return loadNews(forceRefresh);
+      }
+      return undefined;
+    });
+  }
+
   function setOpen(open: boolean, persist = true): void {
+    isOpen = open;
     ui.panel.classList.toggle('hidden', !open);
     if (persist && settings) {
       settings.panel_open = open;
       void api.saveNewsSettings({ panel_open: open }).catch(() => null);
+    }
+    if (open) {
+      void ensureHydratedAndLoad(false);
+    } else {
+      fetchAbort?.abort();
     }
     deps.onPanelToggle?.();
   }
@@ -759,6 +802,7 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
       if (mySeq !== fetchSeq || controller.signal.aborted) return;
 
       items = res.items || [];
+      dirty = false;
       updateCountBadge(items.length);
       if (res.errors && res.errors.length > 0 && items.length === 0) {
         showStatusBanner(
@@ -847,21 +891,11 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     }
   });
 
-  // Hydrate initial saved settings & load active pair news (visibility controlled by right dock controller)
+  // Defer initial /api/news network + scraping work until the News panel is actually opened.
   syncToolbarUI();
-  void api
-    .getNewsSources()
-    .then((loaded) => {
-      settings = loaded;
-      activeHours = loaded.default_hours || 24;
-      pairOnly = loaded.pair_only !== false;
-      activeCategory = loaded.category || 'all';
-      syncToolbarUI();
-      void loadNews(false);
-    })
-    .catch(() => {
-      void loadNews(false);
-    });
+  if (isOpen) {
+    void ensureHydratedAndLoad(false);
+  }
 
   return {
     setSymbol: (symbol: string) => {
@@ -870,12 +904,17 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
       currentSymbol = clean;
       if (pairOnly) {
         items = [];
+        dirty = true;
       }
       syncToolbarUI();
-      void loadNews(false);
+      if (isOpen) {
+        void ensureHydratedAndLoad(false);
+      } else {
+        fetchAbort?.abort();
+      }
     },
     setOpen,
-    refresh: (force = false) => void loadNews(force),
+    refresh: (force = false) => void ensureHydratedAndLoad(force),
     getContextSummary: () => ({
       active_sources: activeSourceNames(),
       hours: activeHours,
