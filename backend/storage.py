@@ -22,6 +22,11 @@ from config import (
     WATCHLIST_FILE,
     ensure_data_dirs,
 )
+from timeframes import (
+    DEFAULT_TOOLBAR_TIMEFRAMES,
+    normalize_timeframe,
+    sanitize_timeframe_list,
+)
 
 _lock = threading.RLock()
 _watchlist_state_cache: dict[str, Any] | None = None
@@ -108,6 +113,8 @@ def get_preferences() -> dict[str, Any]:
             {
                 "symbol": "EURUSD",
                 "timeframe": "1h",
+                "toolbar_timeframes": list(DEFAULT_TOOLBAR_TIMEFRAMES),
+                "custom_timeframes": [],
                 "watchlist_open": True,
                 "volume_visible": True,
                 "trade_history_visible": False,
@@ -121,7 +128,18 @@ def get_preferences() -> dict[str, Any]:
         chart_config = data.get("chart_config")
         return {
             "symbol": str(data.get("symbol") or "EURUSD"),
-            "timeframe": str(data.get("timeframe") or "1h"),
+            "timeframe": normalize_timeframe(str(data.get("timeframe") or "1h")) or "1h",
+            "toolbar_timeframes": sanitize_timeframe_list(
+                data.get("toolbar_timeframes"),
+                fallback=DEFAULT_TOOLBAR_TIMEFRAMES,
+                max_items=32,
+            ),
+            "custom_timeframes": sanitize_timeframe_list(
+                data.get("custom_timeframes"),
+                fallback=[],
+                max_items=32,
+                custom_only=True,
+            ),
             "watchlist_open": bool(data.get("watchlist_open", True)),
             "volume_visible": bool(data.get("volume_visible", True)),
             "trade_history_visible": bool(data.get("trade_history_visible", False)),
@@ -144,6 +162,8 @@ def save_preferences(
     custom_timezones: list[str] | None = None,
     chart_config: dict[str, Any] | None = None,
     native_indicators: list[dict[str, Any]] | None = None,
+    toolbar_timeframes: list[str] | None = None,
+    custom_timeframes: list[str] | None = None,
 ) -> dict[str, Any]:
     with _lock:
         current = get_preferences()
@@ -158,9 +178,30 @@ def save_preferences(
             if custom_timezones is None
             else _sanitize_custom_timezones(custom_timezones)
         )
+        sanitized_toolbar_tfs = (
+            current["toolbar_timeframes"]
+            if toolbar_timeframes is None
+            else sanitize_timeframe_list(
+                toolbar_timeframes,
+                fallback=DEFAULT_TOOLBAR_TIMEFRAMES,
+                max_items=32,
+            )
+        )
+        sanitized_custom_tfs = (
+            current["custom_timeframes"]
+            if custom_timeframes is None
+            else sanitize_timeframe_list(
+                custom_timeframes,
+                fallback=[],
+                max_items=32,
+                custom_only=True,
+            )
+        )
         payload = {
             "symbol": symbol,
-            "timeframe": timeframe,
+            "timeframe": normalize_timeframe(timeframe) or current["timeframe"],
+            "toolbar_timeframes": sanitized_toolbar_tfs,
+            "custom_timeframes": sanitized_custom_tfs,
             "watchlist_open": current["watchlist_open"] if watchlist_open is None else bool(watchlist_open),
             "volume_visible": current["volume_visible"] if volume_visible is None else bool(volume_visible),
             "trade_history_visible": (
@@ -424,6 +465,13 @@ def save_drawings(
 ) -> dict[str, Any]:
     with _lock:
         path = DRAWINGS_DIR / f"{_safe_symbol_filename(symbol)}.json"
+        if not drawings and not groups:
+            path.unlink(missing_ok=True)
+            return {
+                "symbol": symbol,
+                "drawings": [],
+                "updated_at": int(time.time()),
+            }
         payload: dict[str, Any] = {
             "symbol": symbol,
             "drawings": drawings,
@@ -714,8 +762,30 @@ DEFAULT_NEWS_BUILTINS: tuple[dict[str, Any], ...] = (
         "description": "Real-time FX news, central bank insights, forecasts and chart analysis",
         "enabled": True,
     },
+    {
+        "id": "actionforex",
+        "name": "ActionForex",
+        "url": "https://www.actionforex.com",
+        "description": "Daily technical outlooks, Action Insight research and contributor chart analysis",
+        "enabled": True,
+    },
+    {
+        "id": "marketpulse",
+        "name": "MarketPulse (OANDA)",
+        "url": "https://www.marketpulse.com",
+        "description": "Institutional macro commentary, central bank playbooks and multi-asset charts",
+        "enabled": True,
+    },
+    {
+        "id": "fxempire",
+        "name": "FX Empire",
+        "url": "https://www.fxempire.com",
+        "description": "Frequent FX, Gold, Oil, Indices and Crypto forecasts with annotated TradingView charts",
+        "enabled": True,
+    },
 )
 
+DEFAULT_NEWS_HOURS = 48
 ALLOWED_NEWS_HOURS = (6, 12, 24, 48, 168, 720)
 
 
@@ -723,8 +793,8 @@ def _normalize_news_hours(raw: Any) -> int:
     try:
         val = int(raw)
     except (TypeError, ValueError):
-        return 24
-    return val if val in ALLOWED_NEWS_HOURS else 24
+        return DEFAULT_NEWS_HOURS
+    return val if val in ALLOWED_NEWS_HOURS else DEFAULT_NEWS_HOURS
 
 
 def _normalize_news_category(raw: Any) -> str:
@@ -765,10 +835,10 @@ def get_news_settings() -> dict[str, Any]:
         data = _read_json(
             NEWS_SETTINGS_FILE,
             {
-                "builtin_enabled": {"economies": True, "fxstreet": True},
+                "builtin_enabled": {b["id"]: bool(b["enabled"]) for b in DEFAULT_NEWS_BUILTINS},
                 "custom_sources": [],
                 "panel_open": True,
-                "default_hours": 24,
+                "default_hours": DEFAULT_NEWS_HOURS,
                 "pair_only": True,
                 "category": "all",
             },
@@ -787,7 +857,7 @@ def get_news_settings() -> dict[str, Any]:
             "builtins": builtins,
             "custom_sources": custom,
             "panel_open": bool(data.get("panel_open", True)),
-            "default_hours": _normalize_news_hours(data.get("default_hours", 24)),
+            "default_hours": _normalize_news_hours(data.get("default_hours", DEFAULT_NEWS_HOURS)),
             "pair_only": bool(data.get("pair_only", True)),
             "category": _normalize_news_category(data.get("category", "all")),
         }

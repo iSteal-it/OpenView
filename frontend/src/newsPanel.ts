@@ -137,14 +137,16 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
 
   let currentSymbol = deps.getActiveSymbol() || 'EURUSD';
   let settings: NewsSettings | null = null;
-  let activeHours = 24;
+  let activeHours = 48;
   let activeCategory: string = 'all';
   let pairOnly = true;
   let searchQuery = '';
   let items: NewsItem[] = [];
   let loading = false;
+  let loadFailed = false;
   let fetchAbort: AbortController | null = null;
   let fetchSeq = 0;
+  let symbolPreloadTimer: number | null = null;
   let isOpen = !ui.panel.classList.contains('hidden');
   let hydrated = false;
   let hydratePromise: Promise<void> | null = null;
@@ -156,7 +158,7 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
   let lightboxZoomed = false;
 
   function activeSourceNames(): string[] {
-    if (!settings) return ['Economies.com', 'FXStreet'];
+    if (!settings) return ['Economies.com', 'FXStreet', 'ActionForex', 'MarketPulse (OANDA)', 'FX Empire'];
     const names = [
       ...settings.builtins.filter((b) => b.enabled).map((b) => b.name),
       ...settings.custom_sources.filter((c) => c.enabled).map((c) => c.name),
@@ -186,37 +188,40 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     ui.countBadge.classList.toggle('hidden', count <= 0);
   }
 
-  function ensureHydratedAndLoad(forceRefresh = false): Promise<void> {
-    if (hydrated) {
-      if (forceRefresh || dirty || items.length === 0) {
-        return loadNews(forceRefresh);
+  async function ensureHydratedAndLoad(forceRefresh = false): Promise<void> {
+    if (!hydrated) {
+      if (!hydratePromise) {
+        hydratePromise = api
+          .getNewsSources()
+          .then((loaded) => {
+            settings = loaded;
+            activeHours = loaded.default_hours || 48;
+            pairOnly = loaded.pair_only !== false;
+            activeCategory = loaded.category || 'all';
+            hydrated = true;
+            syncToolbarUI();
+          })
+          .catch(() => {
+            hydrated = true;
+          })
+          .finally(() => {
+            hydratePromise = null;
+          });
       }
-      return Promise.resolve();
+      await hydratePromise;
     }
-    if (!hydratePromise) {
-      hydratePromise = api
-        .getNewsSources()
-        .then((loaded) => {
-          settings = loaded;
-          activeHours = loaded.default_hours || 24;
-          pairOnly = loaded.pair_only !== false;
-          activeCategory = loaded.category || 'all';
-          hydrated = true;
-          syncToolbarUI();
-        })
-        .catch(() => {
-          hydrated = true;
-        })
-        .finally(() => {
-          hydratePromise = null;
-        });
+
+    if (!forceRefresh && loading && symbolPreloadTimer === null) {
+      if (isOpen) renderNewsList();
+      return;
     }
-    return hydratePromise.then(() => {
-      if (isOpen || forceRefresh) {
-        return loadNews(forceRefresh);
-      }
-      return undefined;
-    });
+    if (forceRefresh || dirty) {
+      await loadNews(forceRefresh);
+      return;
+    }
+    if (isOpen) {
+      renderNewsList();
+    }
   }
 
   function setOpen(open: boolean, persist = true): void {
@@ -227,9 +232,11 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
       void api.saveNewsSettings({ panel_open: open }).catch(() => null);
     }
     if (open) {
+      if (symbolPreloadTimer !== null) {
+        clearTimeout(symbolPreloadTimer);
+        symbolPreloadTimer = null;
+      }
       void ensureHydratedAndLoad(false);
-    } else {
-      fetchAbort?.abort();
     }
     deps.onPanelToggle?.();
   }
@@ -637,27 +644,71 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
       empty.className = 'news-empty';
       const names = activeSourceNames();
       if (names.length === 0) {
-        empty.textContent = 'All news sources are disabled. Click "Sources" to enable Economies.com or FXStreet.';
+        empty.textContent = 'All news sources are disabled. Click "Sources" to enable a news source.';
+      } else if (loadFailed) {
+        const strong = document.createElement('strong');
+        strong.textContent = 'Unable to load news feed';
+        const line1 = document.createTextNode('Check your connection or backend status and try refreshing.');
+        empty.append(strong, document.createElement('br'), line1);
       } else {
         const hrsText = ui.hoursSelect.selectedOptions[0]?.textContent || `Last ${activeHours}h`;
+        const catLabel =
+          activeCategory === 'analysis'
+            ? 'analysis'
+            : activeCategory === 'news'
+              ? 'news'
+              : 'news';
+        const scopeLabel = pairOnly ? currentSymbol : 'all markets';
         const strong = document.createElement('strong');
-        strong.textContent = `No matching articles for ${pairOnly ? currentSymbol : 'all markets'}`;
-        const line1 = document.createTextNode(`Window: ${hrsText} · Sources: ${names.join(', ')}`);
-        const em1 = document.createElement('em');
-        em1.textContent = 'Last 1 week';
-        const em2 = document.createElement('em');
-        em2.textContent = 'All Markets';
+        strong.textContent = `No ${catLabel} found for ${scopeLabel} in ${hrsText}`;
+        const line1 = document.createTextNode(`Checked: ${names.join(', ')}`);
+
+        const quickActions = document.createElement('div');
+        quickActions.style.marginTop = '10px';
+        quickActions.style.display = 'flex';
+        quickActions.style.justifyContent = 'center';
+        quickActions.style.gap = '6px';
+        quickActions.style.flexWrap = 'wrap';
+
+        const addQuickAction = (label: string, onClick: () => void) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ind-mini-btn';
+          btn.textContent = label;
+          btn.addEventListener('click', onClick);
+          quickActions.appendChild(btn);
+        };
+
+        if (activeHours < 168 || activeHours < 720) {
+          const nextHours = activeHours < 168 ? 168 : 720;
+          addQuickAction(activeHours < 168 ? 'Try Last 1 week' : 'Try Last 1 month', () => {
+            activeHours = nextHours;
+            syncToolbarUI();
+            if (settings) {
+              settings.default_hours = activeHours;
+              void api.saveNewsSettings({ default_hours: activeHours }).catch(() => null);
+            }
+            void loadNews(false);
+          });
+        }
+
+        if (pairOnly) {
+          addQuickAction('Show All Markets', () => {
+            pairOnly = false;
+            syncToolbarUI();
+            if (settings) {
+              settings.pair_only = false;
+              void api.saveNewsSettings({ pair_only: false }).catch(() => null);
+            }
+            void loadNews(false);
+          });
+        }
+
         empty.append(
           strong,
           document.createElement('br'),
           line1,
-          document.createElement('br'),
-          document.createElement('br'),
-          document.createTextNode('Try switching the time window to '),
-          em1,
-          document.createTextNode(' or toggling '),
-          em2,
-          document.createTextNode('.'),
+          ...(quickActions.children.length > 0 ? [quickActions] : []),
         );
       }
       ui.list.appendChild(empty);
@@ -775,13 +826,14 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     }
   }
 
-  async function loadNews(forceRefresh = false): Promise<void> {
+  async function loadNews(forceRefresh = false): Promise<boolean> {
     fetchAbort?.abort();
     const controller = new AbortController();
     fetchAbort = controller;
     const mySeq = ++fetchSeq;
 
     loading = true;
+    loadFailed = false;
     ui.refreshBtn.classList.add('spinning');
     showStatusBanner(null);
     if (items.length === 0) renderNewsList();
@@ -799,22 +851,34 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
         },
         controller.signal,
       );
-      if (mySeq !== fetchSeq || controller.signal.aborted) return;
+      if (mySeq !== fetchSeq || controller.signal.aborted) return false;
 
       items = res.items || [];
       dirty = false;
+      loading = false;
+      ui.refreshBtn.classList.remove('spinning');
       updateCountBadge(items.length);
-      if (res.errors && res.errors.length > 0 && items.length === 0) {
+
+      const enabledCount = activeSourceNames().length;
+      if (res.errors && res.errors.length > 0 && items.length === 0 && res.errors.length >= Math.max(1, enabledCount)) {
+        loadFailed = true;
         showStatusBanner(
           res.errors.map((e) => `${e.source}: ${e.error}`).join(' | '),
           true,
         );
       }
       renderNewsList();
+      return true;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || mySeq !== fetchSeq) return;
+      if (err?.name === 'AbortError' || mySeq !== fetchSeq || controller.signal.aborted) {
+        return false;
+      }
+      loading = false;
+      loadFailed = true;
+      ui.refreshBtn.classList.remove('spinning');
       showStatusBanner(err?.message || 'Unable to load market news.', true);
       renderNewsList();
+      return false;
     } finally {
       if (mySeq === fetchSeq) {
         loading = false;
@@ -832,7 +896,8 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     }
   });
   ui.refreshBtn.addEventListener('click', () => {
-    void loadNews(true).then(() => {
+    void loadNews(true).then((ok) => {
+      if (!ok) return;
       flashButtonConfirm(ui.refreshBtn);
       showAppToast(`News updated (${items.length})`, 'success');
     });
@@ -851,7 +916,7 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
   });
 
   ui.hoursSelect.addEventListener('change', () => {
-    activeHours = Number(ui.hoursSelect.value) || 24;
+    activeHours = Number(ui.hoursSelect.value) || 48;
     if (settings) {
       settings.default_hours = activeHours;
       void api.saveNewsSettings({ default_hours: activeHours }).catch(() => null);
@@ -891,11 +956,9 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     }
   });
 
-  // Defer initial /api/news network + scraping work until the News panel is actually opened.
+  // Automatically hydrate settings and preload current symbol news on startup.
   syncToolbarUI();
-  if (isOpen) {
-    void ensureHydratedAndLoad(false);
-  }
+  void ensureHydratedAndLoad(false);
 
   return {
     setSymbol: (symbol: string) => {
@@ -905,12 +968,23 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
       if (pairOnly) {
         items = [];
         dirty = true;
+        updateCountBadge(0);
       }
       syncToolbarUI();
+      if (symbolPreloadTimer !== null) {
+        clearTimeout(symbolPreloadTimer);
+        symbolPreloadTimer = null;
+      }
+      if (!pairOnly && hydrated && !dirty) {
+        return;
+      }
       if (isOpen) {
         void ensureHydratedAndLoad(false);
       } else {
-        fetchAbort?.abort();
+        symbolPreloadTimer = window.setTimeout(() => {
+          symbolPreloadTimer = null;
+          void ensureHydratedAndLoad(false);
+        }, 120);
       }
     },
     setOpen,

@@ -20,6 +20,7 @@ import {
   type WatchlistItem,
 } from './api';
 import { flashButtonConfirm, showAppToast } from './buttonFeedback';
+import { normalizeTimeframeId } from './timeframePicker';
 
 export interface AIAssistantDeps {
   chart: Vela;
@@ -734,7 +735,8 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
         case 'switch_market': {
           const cur = deps.getActiveMarket();
           const targetSym = String(args.symbol || cur.symbol).trim() || cur.symbol;
-          const targetTf = String(args.timeframe || cur.timeframe).trim() || cur.timeframe;
+          const rawTf = String(args.timeframe || cur.timeframe).trim() || cur.timeframe;
+          const targetTf = normalizeTimeframeId(rawTf) ?? rawTf;
           await switchAndWaitForChartAndIndicators(targetSym, targetTf);
           return wrapOk({
             symbol: deps.getActiveMarket().symbol,
@@ -746,7 +748,8 @@ export function initAIAssistant(deps: AIAssistantDeps): AIAssistantHandle {
         case 'inspect_timeframe': {
           const cur = deps.getActiveMarket();
           const targetSym = String(args.symbol || cur.symbol).trim() || cur.symbol;
-          const targetTf = String(args.timeframe || cur.timeframe).trim() || cur.timeframe;
+          const rawTf = String(args.timeframe || cur.timeframe).trim() || cur.timeframe;
+          const targetTf = normalizeTimeframeId(rawTf) ?? rawTf;
           const rawCount = Number(args.count ?? 150);
           const count = Number.isFinite(rawCount) ? Math.max(10, Math.min(Math.floor(rawCount), 500)) : 150;
           const includeSnapshot = args.include_snapshot !== undefined ? Boolean(args.include_snapshot) : true;

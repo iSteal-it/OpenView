@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 import hashlib
 import html
 import ipaddress
@@ -17,6 +18,7 @@ from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ET
 
 import requests
+from requests.adapters import HTTPAdapter
 
 import storage
 
@@ -31,7 +33,8 @@ REQUEST_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-FEED_CACHE_TTL_SEC = 90.0
+FEED_CACHE_TTL_SEC = 180.0
+FEED_STALE_MAX_SEC = 600.0
 FEED_CACHE_MAX_ITEMS = 64
 ARTICLE_CACHE_TTL_SEC = 900.0
 ARTICLE_CACHE_MAX_ITEMS = 128
@@ -45,6 +48,17 @@ _FEED_CACHE: dict[str, tuple[float, Any]] = {}
 _ARTICLE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _IMAGE_CACHE: dict[str, tuple[float, bytes, str]] = {}
 _ITEM_INDEX: dict[str, dict[str, Any]] = {}
+
+_THREAD_LOCAL = threading.local()
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_EVENTS: dict[str, threading.Event] = {}
+_ERROR_COOLDOWN: dict[str, tuple[float, int, str]] = {}
+_ENRICHING_URLS: set[str] = set()
+_HOST_PACER_LOCK = threading.Lock()
+_HOST_NEXT_TS: dict[str, float] = {}
+_PACED_HOSTS: dict[str, float] = {"www.fxstreet.com": 0.12}
+_NEWS_HTTP_EXECUTOR = ThreadPoolExecutor(max_workers=24, thread_name_prefix="news_http")
+_BG_TASKS: set[asyncio.Task[Any]] = set()
 
 ECONOMIES_HUB_PAGES: tuple[str, ...] = (
     "https://www.economies.com/",
@@ -67,6 +81,22 @@ FXSTREET_RSS_FEEDS: tuple[tuple[str, str], ...] = (
     ("news", "https://www.fxstreet.com/rss/crypto"),
 )
 
+ACTIONFOREX_RSS_FEEDS: tuple[tuple[str, str], ...] = (
+    ("news", "https://www.actionforex.com/feed/"),
+    ("news", "https://www.actionforex.com/category/action-insight/feed/"),
+    ("analysis", "https://www.actionforex.com/category/technical-outlook/feed/"),
+)
+
+MARKETPULSE_RSS_URL = "https://www.marketpulse.com/feed/"
+MARKETPULSE_NEWS_SITEMAPS: tuple[tuple[str, int], ...] = (
+    ("https://www.marketpulse.com/sitemap-news.xml", 25),
+    ("https://www.marketpulse.com/sitemap-newsarticles.xml", 40),
+)
+
+FXEMPIRE_RSS_FEEDS: tuple[tuple[str, str], ...] = (
+    ("analysis", "https://www.fxempire.com/api/v1/en/articles/rss/forecasts"),
+)
+
 FXSTREET_PAIR_SLUGS: set[str] = {
     "eurusd",
     "gbpusd",
@@ -76,14 +106,6 @@ FXSTREET_PAIR_SLUGS: set[str] = {
     "audusd",
     "nzdusd",
     "eurgbp",
-    "eurjpy",
-    "eurchf",
-    "eurcad",
-    "euraud",
-    "audjpy",
-    "gbpaud",
-    "cadjpy",
-    "chfjpy",
 }
 
 CURRENCY_CODES: set[str] = {
@@ -93,45 +115,109 @@ CURRENCY_CODES: set[str] = {
 }
 
 CURRENCY_ALIASES: dict[str, tuple[str, ...]] = {
-    "USD": ("us dollar", "dollar", "greenback", "fed", "fomc", "powell", "nfp", "nonfarm payrolls", "us cpi", "us pce", "treasury", "waller"),
-    "EUR": ("euro", "eurozone", "ecb", "lagarde", "eur area"),
-    "GBP": ("pound", "sterling", "cable", "boe", "bank of england", "bailey", "uk inflation", "uk gdp"),
-    "JPY": ("yen", "boj", "bank of japan", "ueda", "japan"),
-    "AUD": ("aussie", "australian dollar", "rba", "australia"),
-    "NZD": ("kiwi", "new zealand dollar", "rbnz", "new zealand"),
-    "CAD": ("loonie", "canadian dollar", "boc", "bank of canada", "canada"),
-    "CHF": ("swiss franc", "franc", "snb", "switzerland"),
-    "XAU": ("gold", "bullion", "xau", "precious metal"),
-    "XAG": ("silver", "xag"),
+    "USD": ("us dollar", "u.s. dollar", "dollar", "greenback"),
+    "EUR": ("euro",),
+    "GBP": ("pound", "british pound", "sterling", "cable"),
+    "JPY": ("yen", "japanese yen"),
+    "AUD": ("aussie", "australian dollar"),
+    "NZD": ("kiwi", "new zealand dollar"),
+    "CAD": ("loonie", "canadian dollar"),
+    "CHF": ("swiss franc", "franc"),
+    "XAU": ("gold", "spot gold", "bullion"),
+    "XAG": ("silver", "spot silver"),
     "BTC": ("bitcoin", "btc"),
     "ETH": ("ethereum", "ether", "eth"),
-    "XTI": ("crude oil", "wti", "oil"),
-    "XBR": ("brent", "brent oil", "brent crude"),
-    "USO": ("crude oil", "wti", "oil"),
-    "UKO": ("brent", "brent oil", "brent crude"),
+    "XTI": ("crude oil", "wti", "wti crude", "usoil"),
+    "XBR": ("brent", "brent oil", "brent crude", "ukoil"),
+    "USO": ("crude oil", "wti", "wti crude", "usoil"),
+    "UKO": ("brent", "brent oil", "brent crude", "ukoil"),
 }
 
+# Canonical instrument groups covering Pepperstone / MT5 / TradingView symbol name differences.
+_INSTRUMENT_GROUP_DEFS: tuple[dict[str, Any], ...] = (
+    {
+        "symbols": ("XAUUSD", "GOLD", "XAU", "GOLDUSD", "SPOTGOLD", "GC"),
+        "label": "Gold (XAU/USD)",
+        "exact": (
+            "xauusd", "xau/usd", "xau-usd", "xau usd", "xau",
+            "gold", "spot gold", "comex gold", "gold futures", "bullion", "yellow metal",
+        ),
+        "desc_hints": ("gold", "xau"),
+        "exclude_if_without_self": (
+            "xau/eur", "xaueur", "xau/gbp", "xaugbp", "xau/aud", "xauaud", "xau/jpy", "xaujpy", "black gold",
+        ),
+        "self_override": ("xauusd", "xau/usd", "xau-usd", "spot gold", "bullion", "yellow metal"),
+    },
+    {
+        "symbols": ("XAGUSD", "SILVER", "XAG", "SILVERUSD", "SPOTSILVER", "SI"),
+        "label": "Silver (XAG/USD)",
+        "exact": ("xagusd", "xag/usd", "xag-usd", "xag usd", "xag", "silver", "spot silver"),
+        "desc_hints": ("silver", "xag"),
+        "exclude_if_without_self": ("xag/eur", "xageur"),
+        "self_override": ("xagusd", "xag/usd", "xag-usd"),
+    },
+    {"symbols": ("XPTUSD", "PLATINUM", "XPT"), "exact": ("xptusd", "xpt/usd", "platinum")},
+    {"symbols": ("XPDUSD", "PALLADIUM", "XPD"), "exact": ("xpdusd", "xpd/usd", "palladium")},
+    {"symbols": ("COPPER", "XCUUSD", "HG"), "exact": ("copper", "xcuusd", "xcu/usd")},
+    {
+        "symbols": ("USOIL", "XTIUSD", "WTI", "WTIUSD", "USOUSD", "SPOTCRUDE", "CRUDEOIL", "CL"),
+        "exact": (
+            "usoil", "xtiusd", "xti/usd", "xti-usd", "wti", "wti crude",
+            "wti oil", "us crude", "west texas", "crude oil", "spot crude",
+        ),
+        "exclude_if_without_self": ("brent", "brent crude", "brent oil"),
+        "self_override": ("wti", "wti crude", "wti oil", "usoil", "xtiusd", "xti/usd", "west texas"),
+    },
+    {
+        "symbols": ("UKOIL", "XBRUSD", "BRENT", "BRENTUSD", "UKOUSD", "SPOTBRENT"),
+        "exact": ("ukoil", "xbrusd", "xbr/usd", "xbr-usd", "brent", "brent crude", "brent oil", "spot brent"),
+    },
+    {"symbols": ("XNGUSD", "NATGAS", "NGAS", "NG"), "exact": ("xngusd", "xng/usd", "natural gas", "natgas", "henry hub")},
+    {"symbols": ("US500", "SPX500", "SP500", "SPX"), "exact": ("us500", "spx500", "sp500", "s&p 500", "s&p500", "spx"), "desc_hints": ("s&p 500", "s&p500", "us 500", "spx500")},
+    {
+        "symbols": ("NAS100", "USTEC", "US100", "NDX", "NDX100", "NQ100", "USTECH"),
+        "exact": ("nas100", "ustec", "us100", "ndx", "ndx100", "nasdaq 100", "nasdaq-100", "nasdaq composite", "nasdaq"),
+        "desc_hints": ("nasdaq", "us tech 100", "tech 100", "ustec", "nas100"),
+    },
+    {"symbols": ("US30", "DJ30", "WS30", "DJI", "DOW30"), "exact": ("us30", "dj30", "ws30", "dji", "dow jones", "djia", "the dow"), "desc_hints": ("dow jones", "wall street 30", "us 30", "djia")},
+    {"symbols": ("US2000", "RUT", "RUSSELL"), "exact": ("us2000", "russell 2000", "russell")},
+    {"symbols": ("GER40", "DE40", "DAX40", "DAX", "GER30", "DE30"), "exact": ("ger40", "de40", "dax40", "dax 40", "dax 30", "dax"), "desc_hints": ("germany 40", "dax")},
+    {"symbols": ("UK100", "FTSE100", "FTSE"), "exact": ("uk100", "ftse 100", "ftse100", "ftse"), "desc_hints": ("ftse 100", "uk 100")},
+    {"symbols": ("FRA40", "CAC40", "F40"), "exact": ("fra40", "cac 40", "cac40")},
+    {"symbols": ("EU50", "EUSTX50", "STXE50", "SX5E"), "exact": ("eu50", "eustx50", "euro stoxx 50", "euro stoxx", "stoxx 50")},
+    {"symbols": ("ESP35", "SPA35", "IBEX35"), "exact": ("esp35", "ibex 35", "ibex35", "ibex")},
+    {"symbols": ("IT40", "ITA40"), "exact": ("it40", "ita40", "ftse mib")},
+    {"symbols": ("SWI20", "SUI20", "SMI20"), "exact": ("swi20", "sui20", "swiss market index")},
+    {"symbols": ("JPN225", "JP225", "NI225", "NIKKEI", "N225"), "exact": ("jpn225", "jp225", "ni225", "nikkei 225", "nikkei")},
+    {"symbols": ("AUS200", "AU200", "ASX200"), "exact": ("aus200", "au200", "asx 200", "asx200")},
+    {"symbols": ("HK50", "HKG50", "HSI"), "exact": ("hk50", "hkg50", "hang seng", "hsi")},
+    {"symbols": ("CN50", "CHINA50", "CHINAA50"), "exact": ("cn50", "china50", "china a50", "ftse china a50")},
+    {"symbols": ("VIX",), "exact": ("vix", "volatility index", "cboe vix")},
+    {"symbols": ("DXY", "USDX", "DX"), "exact": ("dxy", "us dollar index", "dollar index", "usdx")},
+    {"symbols": ("BTCUSD", "BTC", "XBTUSD"), "exact": ("btcusd", "btc/usd", "btc-usd", "xbtusd", "bitcoin", "btc")},
+    {"symbols": ("ETHUSD", "ETH"), "exact": ("ethusd", "eth/usd", "eth-usd", "ethereum", "ether", "eth")},
+    {"symbols": ("XRPUSD", "XRP"), "exact": ("xrpusd", "xrp/usd", "xrp-usd", "ripple", "xrp")},
+    {"symbols": ("SOLUSD", "SOL"), "exact": ("solusd", "sol/usd", "sol-usd", "solana", "sol")},
+    {"symbols": ("LTCUSD", "LTC"), "exact": ("ltcusd", "ltc/usd", "ltc-usd", "litecoin", "ltc")},
+    {"symbols": ("ADAUSD", "ADA"), "exact": ("adausd", "ada/usd", "ada-usd", "cardano", "ada")},
+    {"symbols": ("DOGEUSD", "DOGE"), "exact": ("dogeusd", "doge/usd", "doge-usd", "dogecoin", "doge")},
+    {"symbols": ("DOTUSD", "DOT"), "exact": ("dotusd", "dot/usd", "dot-usd", "polkadot")},
+    {"symbols": ("AVAXUSD", "AVAX"), "exact": ("avaxusd", "avax/usd", "avax-usd", "avalanche", "avax")},
+    {"symbols": ("BNBUSD", "BNB"), "exact": ("bnbusd", "bnb/usd", "bnb-usd", "binance coin", "bnb")},
+    {"symbols": ("LINKUSD", "LINK"), "exact": ("linkusd", "link/usd", "link-usd", "chainlink")},
+)
+
 INSTRUMENT_SPECS: dict[str, dict[str, Any]] = {
-    "XAUUSD": {"exact": ("xauusd", "xau/usd", "xau-usd", "gold"), "macro": ("bullion", "fed", "fomc", "nfp", "us dollar", "treasury"), "quote": "USD"},
-    "GOLD": {"exact": ("xauusd", "xau/usd", "gold"), "macro": ("bullion", "fed", "fomc", "nfp", "us dollar"), "quote": "USD"},
-    "XAGUSD": {"exact": ("xagusd", "xag/usd", "xag-usd", "silver"), "macro": ("precious", "fed", "us dollar"), "quote": "USD"},
-    "SILVER": {"exact": ("xagusd", "xag/usd", "silver"), "macro": ("precious", "fed", "us dollar"), "quote": "USD"},
-    "USOIL": {"exact": ("crude oil", "wti", "usoil", "xtiusd", "oil"), "macro": ("opec", "energy"), "quote": "USD"},
-    "XTIUSD": {"exact": ("crude oil", "wti", "xtiusd", "oil"), "macro": ("opec", "energy"), "quote": "USD"},
-    "WTI": {"exact": ("crude oil", "wti", "oil"), "macro": ("opec", "energy"), "quote": "USD"},
-    "UKOIL": {"exact": ("brent", "brent oil", "brent crude", "ukoil", "xbrusd"), "macro": ("opec", "crude"), "quote": "USD"},
-    "XBRUSD": {"exact": ("brent", "brent oil", "brent crude", "xbrusd"), "macro": ("opec", "crude"), "quote": "USD"},
-    "XNGUSD": {"exact": ("natural gas", "natgas", "xngusd"), "macro": ("lng", "energy"), "quote": "USD"},
-    "BTCUSD": {"exact": ("btcusd", "btc/usd", "btc-usd", "bitcoin", "btc"), "macro": ("crypto", "etf", "fed"), "quote": "USD"},
-    "ETHUSD": {"exact": ("ethusd", "eth/usd", "eth-usd", "ethereum", "eth"), "macro": ("crypto", "defi", "fed"), "quote": "USD"},
-    "US500": {"exact": ("us500", "s&p 500", "s&p500", "sp500", "spx"), "macro": ("wall street", "us stocks", "fed", "nfp"), "quote": "USD"},
-    "SPX500": {"exact": ("spx500", "s&p 500", "s&p500", "sp500", "spx"), "macro": ("wall street", "us stocks", "fed"), "quote": "USD"},
-    "NAS100": {"exact": ("nas100", "nasdaq", "ustec", "ndx"), "macro": ("tech stocks", "wall street", "semiconductor", "nvidia", "fed"), "quote": "USD"},
-    "USTEC": {"exact": ("ustec", "nasdaq", "nas100", "ndx"), "macro": ("tech stocks", "wall street", "fed"), "quote": "USD"},
-    "US30": {"exact": ("us30", "dow jones", "djia", "dow"), "macro": ("wall street", "us stocks", "fed"), "quote": "USD"},
-    "GER40": {"exact": ("ger40", "dax", "dax 40", "germany"), "macro": ("eurozone", "ecb", "european stocks"), "quote": "EUR"},
-    "UK100": {"exact": ("uk100", "ftse", "ftse 100"), "macro": ("uk", "boe", "london stocks"), "quote": "GBP"},
-    "JPN225": {"exact": ("jpn225", "nikkei", "nikkei 225"), "macro": ("japan", "boj", "yen"), "quote": "JPY"},
+    sym: {
+        "canonical": grp["symbols"][0],
+        "label": grp.get("label") or grp["symbols"][0],
+        "exact": grp["exact"],
+        "desc_hints": tuple(dict.fromkeys((*grp.get("desc_hints", ()), *grp["exact"]))),
+        "exclude_if_without_self": grp.get("exclude_if_without_self", ()),
+        "self_override": grp.get("self_override", ()),
+    }
+    for grp in _INSTRUMENT_GROUP_DEFS
+    for sym in grp["symbols"]
 }
 
 
@@ -228,6 +314,17 @@ def _validate_public_http_url(raw_url: str) -> str:
     return url
 
 
+def _get_http_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "http_session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _THREAD_LOCAL.http_session = session
+    return session
+
+
 def _safe_requests_get(
     url: str,
     *,
@@ -237,8 +334,9 @@ def _safe_requests_get(
     max_redirects: int = 5,
 ) -> requests.Response:
     current_url = _validate_public_http_url(url)
+    session = _get_http_session()
     for _ in range(max_redirects + 1):
-        resp = requests.get(
+        resp = session.get(
             current_url,
             headers=headers,
             timeout=timeout,
@@ -256,25 +354,195 @@ def _safe_requests_get(
     raise ValueError("Too many HTTP redirects")
 
 
-def _http_get_text(url: str, *, timeout: float = 12.0, force_refresh: bool = False) -> str:
+def _decode_response_text(resp: requests.Response, raw_bytes: bytes, *, allow_replace: bool = False) -> str:
+    content_type = (resp.headers.get("content-type") or "").lower()
+    text: str | None = None
+    if "charset=" not in content_type:
+        head_chunk = raw_bytes[:2048].decode("ascii", errors="ignore")
+        meta_m = re.search(r'<meta[^>]+charset=["\']?\s*([A-Za-z0-9_-]+)', head_chunk, flags=re.I)
+        if meta_m:
+            try:
+                text = raw_bytes.decode(meta_m.group(1), errors="replace")
+            except LookupError:
+                text = None
+        if text is None:
+            try:
+                text = raw_bytes.decode("utf-8", errors="replace" if allow_replace else "strict")
+            except UnicodeDecodeError:
+                text = None
+    if text is None:
+        enc = getattr(resp, "encoding", None)
+        if not enc or enc.lower() == "iso-8859-1":
+            enc = getattr(resp, "apparent_encoding", None) or "utf-8"
+        text = raw_bytes.decode(enc, errors="replace")
+    return text
+
+
+def _pace_host_if_needed(url: str) -> None:
+    host = (urlparse(url).hostname or "").lower()
+    min_gap = _PACED_HOSTS.get(host)
+    if not min_gap:
+        return
+    with _HOST_PACER_LOCK:
+        now = time.monotonic()
+        next_allowed = _HOST_NEXT_TS.get(host, 0.0)
+        if next_allowed > now:
+            wait_s = min(next_allowed - now, 1.0)
+            _HOST_NEXT_TS[host] = next_allowed + min_gap
+        else:
+            wait_s = 0.0
+            _HOST_NEXT_TS[host] = now + min_gap
+    if wait_s > 0:
+        time.sleep(wait_s)
+
+
+def _fetch_text_live(url: str, *, timeout: float, max_bytes: int | None) -> str:
+    _pace_host_if_needed(url)
+    stream = max_bytes is not None
+    resp = _safe_requests_get(url, headers=REQUEST_HEADERS, timeout=timeout, stream=stream)
+    try:
+        resp.raise_for_status()
+        if max_bytes is not None:
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                remaining = max_bytes - total
+                if remaining <= 0:
+                    break
+                if len(chunk) > remaining:
+                    chunks.append(chunk[:remaining])
+                    total += remaining
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw_bytes = b"".join(chunks)
+            return _decode_response_text(resp, raw_bytes, allow_replace=True)
+        return _decode_response_text(resp, resp.content, allow_replace=False)
+    finally:
+        close_fn = getattr(resp, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _refresh_feed_cache_entry(
+    url: str,
+    cache_key: str,
+    *,
+    timeout: float,
+    max_bytes: int | None,
+) -> str:
+    text = _fetch_text_live(url, timeout=timeout, max_bytes=max_bytes)
+    _cache_put_ttl(_FEED_CACHE, cache_key, (time.monotonic(), text), FEED_STALE_MAX_SEC, FEED_CACHE_MAX_ITEMS)
+    return text
+
+
+def _schedule_swr_refresh(url: str, cache_key: str, *, timeout: float, max_bytes: int | None) -> None:
+    with _INFLIGHT_LOCK:
+        if cache_key in _INFLIGHT_EVENTS:
+            return
+        evt = threading.Event()
+        _INFLIGHT_EVENTS[cache_key] = evt
+
+    def runner() -> None:
+        try:
+            _refresh_feed_cache_entry(url, cache_key, timeout=timeout, max_bytes=max_bytes)
+        except Exception:
+            pass
+        finally:
+            evt.set()
+            with _INFLIGHT_LOCK:
+                if _INFLIGHT_EVENTS.get(cache_key) is evt:
+                    _INFLIGHT_EVENTS.pop(cache_key, None)
+
+    try:
+        _NEWS_HTTP_EXECUTOR.submit(runner)
+    except Exception:
+        evt.set()
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT_EVENTS.get(cache_key) is evt:
+                _INFLIGHT_EVENTS.pop(cache_key, None)
+
+
+def _http_get_text(
+    url: str,
+    *,
+    timeout: float = 12.0,
+    force_refresh: bool = False,
+    max_bytes: int | None = None,
+) -> str:
+    cache_key = f"{url}#cap={max_bytes}" if max_bytes is not None else url
     now_mono = time.monotonic()
+    stale_fallback: tuple[float, str] | None = None
+
+    with _CACHE_LOCK:
+        cached = _FEED_CACHE.get(cache_key)
+        if cached is not None:
+            age = now_mono - float(cached[0])
+            text_val = str(cached[1])
+            if not force_refresh and age < FEED_CACHE_TTL_SEC:
+                return text_val
+            if age < FEED_STALE_MAX_SEC * 2:
+                stale_fallback = (age, text_val)
+
+    if not force_refresh and stale_fallback is not None and stale_fallback[0] < FEED_STALE_MAX_SEC:
+        _schedule_swr_refresh(url, cache_key, timeout=timeout, max_bytes=max_bytes)
+        return stale_fallback[1]
+
     if not force_refresh:
         with _CACHE_LOCK:
-            cached = _FEED_CACHE.get(url)
-            if cached is not None and (now_mono - cached[0]) < FEED_CACHE_TTL_SEC:
-                return str(cached[1])
+            cool = _ERROR_COOLDOWN.get(cache_key)
+            if cool is not None:
+                if now_mono < cool[0]:
+                    raise RuntimeError(f"Cooldown active ({cool[1]}): {cool[2]}")
+                _ERROR_COOLDOWN.pop(cache_key, None)
 
-    resp = _safe_requests_get(url, headers=REQUEST_HEADERS, timeout=timeout)
-    resp.raise_for_status()
-    if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
-        resp.encoding = resp.apparent_encoding or "utf-8"
-    text = resp.text
-    with _CACHE_LOCK:
-        if len(_FEED_CACHE) >= FEED_CACHE_MAX_ITEMS:
-            oldest_key = min(_FEED_CACHE.items(), key=lambda kv: kv[1][0])[0]
-            _FEED_CACHE.pop(oldest_key, None)
-        _FEED_CACHE[url] = (time.monotonic(), text)
-    return text
+    wait_evt: threading.Event | None = None
+    own_evt: threading.Event | None = None
+    with _INFLIGHT_LOCK:
+        existing_evt = _INFLIGHT_EVENTS.get(cache_key)
+        if existing_evt is not None:
+            wait_evt = existing_evt
+        else:
+            own_evt = threading.Event()
+            _INFLIGHT_EVENTS[cache_key] = own_evt
+
+    if wait_evt is not None:
+        wait_evt.wait(timeout=timeout + 2.0)
+        with _CACHE_LOCK:
+            cached_after = _FEED_CACHE.get(cache_key)
+            if cached_after is not None and (time.monotonic() - float(cached_after[0])) < FEED_STALE_MAX_SEC:
+                return str(cached_after[1])
+            cool_after = _ERROR_COOLDOWN.get(cache_key)
+            if not force_refresh and cool_after is not None and time.monotonic() < cool_after[0]:
+                raise RuntimeError(f"Cooldown active ({cool_after[1]}): {cool_after[2]}")
+        return _http_get_text(url, timeout=timeout, force_refresh=force_refresh, max_bytes=max_bytes)
+
+    assert own_evt is not None
+    try:
+        text = _refresh_feed_cache_entry(url, cache_key, timeout=timeout, max_bytes=max_bytes)
+        with _CACHE_LOCK:
+            _ERROR_COOLDOWN.pop(cache_key, None)
+        return text
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status == 429 and stale_fallback is not None:
+            backoff_ts = time.monotonic() - max(0.0, FEED_CACHE_TTL_SEC - 30.0)
+            _cache_put_ttl(_FEED_CACHE, cache_key, (backoff_ts, stale_fallback[1]), FEED_STALE_MAX_SEC, FEED_CACHE_MAX_ITEMS)
+            return stale_fallback[1]
+        if status in (404, 410, 429):
+            cool_ttl = 1800.0 if status in (404, 410) else 45.0
+            with _CACHE_LOCK:
+                if len(_ERROR_COOLDOWN) >= FEED_CACHE_MAX_ITEMS:
+                    _ERROR_COOLDOWN.clear()
+                _ERROR_COOLDOWN[cache_key] = (time.monotonic() + cool_ttl, int(status), str(exc))
+        raise
+    finally:
+        own_evt.set()
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT_EVENTS.get(cache_key) is own_evt:
+                _INFLIGHT_EVENTS.pop(cache_key, None)
 
 
 def _local_tag(tag: str) -> str:
@@ -283,11 +551,19 @@ def _local_tag(tag: str) -> str:
 
 def _normalize_symbol(symbol: str) -> str:
     raw = re.sub(r"^rawcharting:", "", (symbol or "").strip(), flags=re.IGNORECASE)
-    base = re.sub(r"\.(?:raw|pro|std|ecn|var|fix|zero|mini|micro|cent|[A-Za-z0-9]+)$", "", raw, flags=re.IGNORECASE)
-    base = re.sub(r"(?:_i|[#+])$", "", base, flags=re.IGNORECASE)
+    base = re.sub(r"\.[A-Za-z0-9]+$", "", raw)
+    base = re.sub(
+        r"(?:[-_](?:raw|pro|std|ecn|var|fix|zero|mini|micro|cent|sb|cfd)|_i|[#+])$",
+        "",
+        base,
+        flags=re.IGNORECASE,
+    )
     if len(base) >= 7 and base[-1] in ("m", "c") and base[:-1].isupper():
         base = base[:-1]
-    return re.sub(r"[^A-Za-z0-9]", "", base).upper()
+    alnum = re.sub(r"[^A-Za-z0-9]", "", base).upper()
+    if len(alnum) > 6 and alnum.endswith("CASH"):
+        alnum = alnum[:-4]
+    return alnum
 
 
 def _extract_pair_tokens(text: str) -> set[str]:
@@ -301,65 +577,214 @@ def _extract_pair_tokens(text: str) -> set[str]:
     return found
 
 
-def _build_symbol_profile(symbol: str) -> dict[str, Any]:
+_META_DESCRIPTION_STOPWORDS: set[str] = {
+    "inc", "corp", "corporation", "ltd", "limited", "plc", "group", "holdings", "holding",
+    "nv", "sa", "ag", "se", "co", "the", "and", "vs", "usd", "eur", "gbp", "jpy",
+    "spot", "cash", "cfd", "cfds", "index", "indices", "futures", "future", "mini",
+    "micro", "pro", "raw", "std", "ecn", "dollar", "us", "uk", "eu", "price",
+}
+
+
+def needs_broker_metadata(symbol: str) -> bool:
+    """Return True when static alias maps don't already recognize the broker ticker."""
     alnum = _normalize_symbol(symbol)
     if not alnum:
-        return {"alnum": "", "exact": [], "macro": [], "base": "", "quote": "", "other_asset_conflict": []}
+        return False
+    if alnum in INSTRUMENT_SPECS:
+        return False
+    if len(alnum) == 6 and alnum[:3] in CURRENCY_CODES and alnum[3:] in CURRENCY_CODES:
+        return False
+    return True
+
+
+def _fx_pair_profile(pair_code: str) -> dict[str, Any]:
+    base, quote = pair_code[:3], pair_code[3:]
+    exact = [
+        pair_code.lower(),
+        f"{base.lower()}/{quote.lower()}",
+        f"{base.lower()}-{quote.lower()}",
+        f"{base.lower()} {quote.lower()}",
+    ]
+    base_aliases = list(CURRENCY_ALIASES.get(base, ()))
+    quote_aliases = list(CURRENCY_ALIASES.get(quote, ()))
+    return {
+        "alnum": pair_code,
+        "asset_label": f"{base}/{quote}",
+        "exact": exact,
+        "exclude_if_without_self": (),
+        "self_override": (),
+        "base": base,
+        "quote": quote,
+        "base_aliases": [base.lower(), *base_aliases],
+        "quote_aliases": [quote.lower(), *quote_aliases],
+        "is_fx_pair": True,
+    }
+
+
+def _extract_description_terms(description: str) -> list[str]:
+    clean = re.sub(r"\([^)]*\)", " ", description or "")
+    words = [w.lower() for w in re.findall(r"[A-Za-z0-9&'-]{3,}", clean)]
+    filtered = [w for w in words if w not in _META_DESCRIPTION_STOPWORDS and not w.isdigit()]
+    terms: list[str] = []
+    if len(filtered) >= 2:
+        terms.append(" ".join(filtered[:2]))
+    for w in filtered[:2]:
+        if len(w) >= 4:
+            terms.append(w)
+    return list(dict.fromkeys(terms))
+
+
+def _build_symbol_profile(
+    symbol: str,
+    symbol_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    alnum = _normalize_symbol(symbol)
+    if not alnum:
+        return {
+            "alnum": "",
+            "asset_label": "",
+            "exact": [],
+            "exclude_if_without_self": (),
+            "self_override": (),
+            "base": "",
+            "quote": "",
+            "is_fx_pair": False,
+        }
 
     spec = INSTRUMENT_SPECS.get(alnum)
     if spec:
         return {
             "alnum": alnum,
+            "asset_label": spec["label"],
             "exact": list(spec["exact"]),
-            "macro": list(spec.get("macro", ())),
-            "base": alnum[:3],
-            "quote": spec.get("quote", ""),
+            "exclude_if_without_self": tuple(spec.get("exclude_if_without_self", ())),
+            "self_override": tuple(spec.get("self_override", ())),
+            "base": "",
+            "quote": "",
             "is_fx_pair": False,
         }
 
     if len(alnum) == 6 and alnum[:3] in CURRENCY_CODES and alnum[3:] in CURRENCY_CODES:
-        base, quote = alnum[:3], alnum[3:]
-        exact = [
-            alnum.lower(),
-            f"{base.lower()}/{quote.lower()}",
-            f"{base.lower()}-{quote.lower()}",
-            f"{base.lower()} {quote.lower()}",
-        ]
-        base_aliases = list(CURRENCY_ALIASES.get(base, (base.lower(),)))
-        quote_aliases = list(CURRENCY_ALIASES.get(quote, (quote.lower(),)))
-        return {
-            "alnum": alnum,
-            "exact": exact,
-            "base": base,
-            "quote": quote,
-            "base_aliases": [base.lower(), *base_aliases],
-            "quote_aliases": [quote.lower(), *quote_aliases],
-            "is_fx_pair": True,
-        }
+        return _fx_pair_profile(alnum)
 
-    exact = [alnum.lower()]
-    macro: list[str] = []
-    for code, aliases in CURRENCY_ALIASES.items():
-        if code in alnum:
-            exact.append(code.lower())
-            macro.extend(aliases)
+    # Resolve unknown broker ticker via live MT5 symbol metadata (description / currency_base / currency_profit).
+    if isinstance(symbol_meta, dict):
+        desc = str(symbol_meta.get("description") or "").strip()
+        desc_low = desc.lower()
+        path_low = str(symbol_meta.get("path") or "").lower()
+        c_base = str(symbol_meta.get("currency_base") or "").strip().upper()
+        c_profit = str(symbol_meta.get("currency_profit") or "").strip().upper()
+
+        # 1. Check currency_base + currency_profit for FX/metal pairs with non-standard broker tickers.
+        if (
+            c_base in CURRENCY_CODES
+            and c_profit in CURRENCY_CODES
+            and c_base != c_profit
+            and not any(tok in path_low for tok in ("share", "stock", "equity", "equities", "etf"))
+        ):
+            pair_code = f"{c_base}{c_profit}"
+            meta_spec = INSTRUMENT_SPECS.get(pair_code)
+            if meta_spec:
+                return {
+                    "alnum": pair_code,
+                    "asset_label": meta_spec["label"],
+                    "exact": list(dict.fromkeys([alnum.lower(), *meta_spec["exact"]])),
+                    "exclude_if_without_self": tuple(meta_spec.get("exclude_if_without_self", ())),
+                    "self_override": tuple(meta_spec.get("self_override", ())),
+                    "base": "",
+                    "quote": "",
+                    "is_fx_pair": False,
+                }
+            if "fx" in path_low or "forex" in path_low or "vs" in desc_low or "/" in desc_low:
+                prof = _fx_pair_profile(pair_code)
+                prof["exact"].append(alnum.lower())
+                return prof
+
+        # 2. Match MT5 description against canonical asset groups (e.g. "US Tech 100", "Gold Spot", "Brent Crude Oil").
+        if desc_low:
+            for sym_key in dict.fromkeys(grp["symbols"][0] for grp in _INSTRUMENT_GROUP_DEFS):
+                mspec = INSTRUMENT_SPECS[sym_key]
+                if any(_contains_term(desc_low, h) for h in mspec["desc_hints"]):
+                    return {
+                        "alnum": sym_key,
+                        "asset_label": mspec["label"],
+                        "exact": list(dict.fromkeys([alnum.lower(), *mspec["exact"]])),
+                        "exclude_if_without_self": tuple(mspec.get("exclude_if_without_self", ())),
+                        "self_override": tuple(mspec.get("self_override", ())),
+                        "base": "",
+                        "quote": "",
+                        "is_fx_pair": False,
+                    }
+
+            # 3. Stocks / individual futures / unlisted CFDs: combine ticker + cleaned company/asset name from MT5 description.
+            extra_terms = _extract_description_terms(desc)
+            if extra_terms:
+                return {
+                    "alnum": alnum,
+                    "asset_label": desc,
+                    "exact": list(dict.fromkeys([alnum.lower(), *extra_terms])),
+                    "exclude_if_without_self": (),
+                    "self_override": (),
+                    "base": "",
+                    "quote": "",
+                    "is_fx_pair": False,
+                }
+
     return {
         "alnum": alnum,
-        "exact": list(dict.fromkeys(exact)),
-        "macro": list(dict.fromkeys(macro)),
+        "asset_label": alnum,
+        "exact": [alnum.lower()],
+        "exclude_if_without_self": (),
+        "self_override": (),
         "base": "",
         "quote": "",
         "is_fx_pair": False,
     }
 
 
+@lru_cache(maxsize=512)
+def _term_pattern(term: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")
+
+
 def _contains_term(haystack: str, term: str) -> bool:
     t = term.strip().lower()
     if not t:
         return False
-    if len(t) <= 3 and t.isalnum():
-        return bool(re.search(rf"\b{re.escape(t)}\b", haystack))
+    if re.fullmatch(r"[a-z0-9][a-z0-9\s/&.-]*[a-z0-9]|[a-z0-9]", t):
+        return bool(_term_pattern(t).search(haystack))
     return t in haystack
+
+
+_NON_FX_PRIMARY_TERMS: tuple[str, ...] = (
+    "gold",
+    "silver",
+    "bitcoin",
+    "ethereum",
+    "crude oil",
+    "brent",
+    "oil",
+    "natural gas",
+    "platinum",
+    "copper",
+    "equities",
+    "stocks",
+    "wall street",
+    "nasdaq",
+    "s&p 500",
+    "sp500",
+    "dow jones",
+)
+
+
+_THIRD_CURRENCY_ADJECTIVES: dict[str, tuple[str, ...]] = {
+    "JPY": ("japanese", "japan"),
+    "GBP": ("british", "uk"),
+    "AUD": ("australian", "australia"),
+    "NZD": ("new zealand",),
+    "CAD": ("canadian", "canada"),
+    "CHF": ("swiss", "switzerland"),
+}
 
 
 def _score_item_relevance(
@@ -367,126 +792,68 @@ def _score_item_relevance(
     profile: dict[str, Any],
     query: str,
 ) -> tuple[int, str]:
-    """Score relevance for the selected chart symbol and optional query."""
+    """Score strict relevance for the selected chart symbol and optional query."""
     title = str(item.get("title") or "")
     summary = str(item.get("summary") or "")
     url = str(item.get("url") or "")
     url_tail = url.rstrip("/").rsplit("/", 1)[-1]
-    pair_tag = _normalize_symbol(str(item.get("pair_tag") or ""))
     cats = " ".join(item.get("categories") or [])
 
     query_tokens = re.findall(r"[A-Za-z0-9/&+-]{2,}", query.lower()) if query else []
     full_haystack = f"{title} {summary} {cats} {url}".lower()
-    if query_tokens:
-        if not all(_contains_term(full_haystack, qt) for qt in query_tokens):
-            return 0, ""
+    if query_tokens and not all(_contains_term(full_haystack, qt) for qt in query_tokens):
+        return 0, ""
 
     alnum = profile.get("alnum", "")
     if not alnum:
         return (10 if query_tokens else 1), (query or "Market")
 
+    title_low = title.lower()
     title_slug_hay = f"{title} {url_tail}".lower()
-    title_sum_hay = f"{title} {summary}".lower()
-
-    # Detect explicit pairs in title / article slug / pair_tag
     explicit_pairs = _extract_pair_tokens(f"{title} {url_tail}")
-    if pair_tag and len(pair_tag) == 6 and pair_tag[:3] in CURRENCY_CODES and pair_tag[3:] in CURRENCY_CODES:
-        explicit_pairs.add(pair_tag)
 
-    # Check if this item explicitly belongs to a DIFFERENT pair (e.g. GBPAUD or USDCAD when EURUSD is selected)
     if profile.get("is_fx_pair"):
         target_pair = alnum
-        if target_pair in explicit_pairs or any(_contains_term(title_sum_hay, t) for t in profile["exact"]):
+        if target_pair in explicit_pairs or any(_contains_term(title_slug_hay, t) for t in profile["exact"]):
             return 40, f"{profile['base']}/{profile['quote']}"
-        if any(_contains_term(url.lower(), t) for t in profile["exact"]) and not explicit_pairs:
-            return 35, f"{profile['base']}/{profile['quote']}"
 
-        # Exclude if item explicitly targets another specific pair and doesn't discuss our target pair
-        if explicit_pairs and target_pair not in explicit_pairs:
+        # Exclude articles explicitly targeting a different FX/metal pair (e.g. EURGBP or USDJPY).
+        if explicit_pairs:
             return 0, ""
 
-        # Check non-FX primary focus conflicts (e.g. Gold/Oil/Equities/Bitcoin headlines shouldn't match EURUSD just because USD/US appears)
-        non_fx_primary = (
-            "gold",
-            "silver",
-            "bitcoin",
-            "ethereum",
-            "crude oil",
-            "brent",
-            "oil",
-            "natural gas",
-            "platinum",
-            "copper",
-            "pi network",
-            "ripple",
-            "equities",
-            "stocks",
-            "wall street",
-            "nasdaq",
-            "s&p 500",
-            "sp500",
-            "dow jones",
-            "semiconductor",
-            "nvidia",
-            "ai fears",
-        )
-        title_low = title.lower()
-        if any(_contains_term(title_low, nf) for nf in non_fx_primary):
-            non_usd_aliases = (
-                profile["quote_aliases"]
-                if profile["base"] == "USD"
-                else profile["base_aliases"]
-            )
-            if not any(_contains_term(title_low, a) for a in non_usd_aliases):
-                return 0, ""
+        # Reject commodity/equity/crypto-led headlines when strict pair filtering is active.
+        if any(_contains_term(title_low, nf) for nf in _NON_FX_PRIMARY_TERMS):
+            return 0, ""
 
-        # Check constituent currency / central bank relevance
         base_in_title = any(_contains_term(title_low, a) for a in profile["base_aliases"])
         quote_in_title = any(_contains_term(title_low, a) for a in profile["quote_aliases"])
+        if not (base_in_title and quote_in_title):
+            return 0, ""
+
+        # Ensure a third currency isn't turning this into a non-target pair headline.
         other_currencies = [
-            c for c in ("USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF")
+            c for c in ("USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF", "XAU", "XAG")
             if c not in {profile["base"], profile["quote"]}
         ]
         other_in_title = any(
             _contains_term(title_low, ot)
             for oc in other_currencies
-            for ot in (oc.lower(), *CURRENCY_ALIASES.get(oc, ()))
+            for ot in (oc.lower(), *CURRENCY_ALIASES.get(oc, ()), *_THIRD_CURRENCY_ADJECTIVES.get(oc, ()))
         )
-
-        # If the headline explicitly leads with an unrelated currency (e.g. CHF or USD for EURNZD)
-        # and neither of our pair's currencies is in the headline, exclude peripheral summary mentions.
-        if other_in_title and not base_in_title and not quote_in_title:
+        if other_in_title:
             return 0, ""
 
-        base_hits = sum(1 for a in profile["base_aliases"] if _contains_term(title_sum_hay, a))
-        quote_hits = sum(1 for a in profile["quote_aliases"] if _contains_term(title_sum_hay, a))
-        if base_in_title and quote_in_title:
-            return 28, f"{profile['base']} & {profile['quote']}"
-        if base_in_title and quote_hits > 0:
-            return 24, f"{profile['base']} & {profile['quote']}"
-        if quote_in_title and base_hits > 0:
-            return 22, f"{profile['base']} & {profile['quote']}"
-        if base_in_title:
-            return 16, profile["base"]
-        if quote_in_title and not other_in_title:
-            return 10, profile["quote"]
-        return 0, ""
+        return 30, f"{profile['base']} & {profile['quote']}"
 
-    # Non-FX instruments (Gold, Silver, Oil, Crypto, Indices)
-    if any(_contains_term(title_slug_hay, t) for t in profile["exact"]) or any(
-        _contains_term(title_sum_hay, t) for t in profile["exact"]
-    ):
+    # Non-FX instruments (Gold/XAUUSD, Oil/WTI/Brent, Indices, Metals, Crypto, DXY)
+    exclude_terms = profile.get("exclude_if_without_self") or ()
+    if exclude_terms and any(_contains_term(title_slug_hay, ex) for ex in exclude_terms):
+        override_terms = profile.get("self_override") or ()
+        if not override_terms or not any(_contains_term(title_slug_hay, ov) for ov in override_terms):
+            return 0, ""
+
+    if any(_contains_term(title_slug_hay, t) for t in profile["exact"]):
         return 40, alnum
-    if any(_contains_term(url.lower(), t) for t in profile["exact"]) and not explicit_pairs:
-        return 30, alnum
-
-    macro_hits = sum(1 for m in profile.get("macro", ()) if _contains_term(title_sum_hay, m))
-    if macro_hits > 0 and not explicit_pairs:
-        # Don't match generic USD news unless it strongly discusses macro or index drivers
-        if macro_hits >= 2 or profile.get("quote") == "USD" and any(
-            _contains_term(title.lower(), k) for k in ("fed", "fomc", "nonfarm", "payrolls", "cpi", "pce", "wall street")
-        ):
-            return 10, f"{alnum} Macro"
 
     return 0, ""
 
@@ -684,32 +1051,31 @@ def _fetch_economies_sync(force_refresh: bool = False) -> dict[str, Any]:
         except Exception as exc:
             return sm_url, None, f"{sm_url}: {exc}"
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        hub_futures = [pool.submit(fetch_hub, h) for h in ECONOMIES_HUB_PAGES]
-        sm_futures = [pool.submit(fetch_sm, pair) for pair in ECONOMIES_SITEMAPS]
+    hub_futures = [_NEWS_HTTP_EXECUTOR.submit(fetch_hub, h) for h in ECONOMIES_HUB_PAGES]
+    sm_futures = [_NEWS_HTTP_EXECUTOR.submit(fetch_sm, pair) for pair in ECONOMIES_SITEMAPS]
 
-        for fut in hub_futures:
-            _url, items, err = fut.result()
-            if err:
-                errors.append(err)
-                continue
-            for item in items or ():
-                key = item["url"].rstrip("/")
-                existing = by_url.get(key)
-                if existing is None or (item.get("summary") and not existing.get("summary")) or (
-                    item.get("has_charts") and not existing.get("has_charts")
-                ):
-                    by_url[key] = item
+    for fut in hub_futures:
+        _url, items, err = fut.result()
+        if err:
+            errors.append(err)
+            continue
+        for item in items or ():
+            key = item["url"].rstrip("/")
+            existing = by_url.get(key)
+            if existing is None or (item.get("summary") and not existing.get("summary")) or (
+                item.get("has_charts") and not existing.get("has_charts")
+            ):
+                by_url[key] = item
 
-        for fut in sm_futures:
-            _url, items, err = fut.result()
-            if err:
-                errors.append(err)
-                continue
-            for item in items or ():
-                key = item["url"].rstrip("/")
-                if key not in by_url:
-                    by_url[key] = item
+    for fut in sm_futures:
+        _url, items, err = fut.result()
+        if err:
+            errors.append(err)
+            continue
+        for item in items or ():
+            key = item["url"].rstrip("/")
+            if key not in by_url:
+                by_url[key] = item
 
     return {
         "source_id": "economies",
@@ -849,7 +1215,7 @@ def _parse_fxstreet_pair_page(html_text: str, pair_code: str) -> list[dict[str, 
             "charts": cached_charts,
             "thumbnail_url": "",
             "has_charts": len(cached_charts) > 0,
-            "pair_tag": pair_code,
+            "pair_tag": "",
             "categories": [cat_seg.capitalize()],
         })
     return items
@@ -869,6 +1235,13 @@ def _fetch_fxstreet_sync(symbol: str = "", force_refresh: bool = False) -> dict[
 
     alnum = _normalize_symbol(symbol)
     pair_slug = alnum.lower() if alnum.lower() in FXSTREET_PAIR_SLUGS else ""
+    is_crypto_sym = not alnum or any(
+        c in alnum for c in ("BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LTC", "BNB", "AVAX", "DOT", "LINK", "UNI", "BCH", "MATIC")
+    )
+    selected_feeds = [
+        entry for entry in FXSTREET_RSS_FEEDS
+        if is_crypto_sym or not entry[1].endswith("/rss/crypto")
+    ]
 
     def fetch_pair_page(slug: str) -> list[dict[str, Any]]:
         pair_url = f"https://www.fxstreet.com/currencies/{slug}"
@@ -878,36 +1251,35 @@ def _fetch_fxstreet_sync(symbol: str = "", force_refresh: bool = False) -> dict[
         except Exception:
             return []
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        rss_futures = [pool.submit(fetch_rss, entry) for entry in FXSTREET_RSS_FEEDS]
-        pair_future = pool.submit(fetch_pair_page, pair_slug) if pair_slug else None
+    rss_futures = [_NEWS_HTTP_EXECUTOR.submit(fetch_rss, entry) for entry in selected_feeds]
+    pair_future = _NEWS_HTTP_EXECUTOR.submit(fetch_pair_page, pair_slug) if pair_slug else None
 
-        for fut in rss_futures:
-            items, err = fut.result()
-            if err:
-                errors.append(err)
-                continue
-            for item in items or ():
-                key = item["url"].rstrip("/")
-                existing = by_url.get(key)
-                if existing is None:
-                    by_url[key] = item
-                else:
-                    if not existing.get("summary") and item.get("summary"):
-                        existing["summary"] = item["summary"]
-                    if not existing.get("pair_tag") and item.get("pair_tag"):
-                        existing["pair_tag"] = item["pair_tag"]
-                    if not existing.get("thumbnail_url") and item.get("thumbnail_url"):
-                        existing["thumbnail_url"] = item["thumbnail_url"]
-                    if not existing.get("charts") and item.get("charts"):
-                        existing["charts"] = item["charts"]
-                        existing["has_charts"] = True
+    for fut in rss_futures:
+        items, err = fut.result()
+        if err:
+            errors.append(err)
+            continue
+        for item in items or ():
+            key = item["url"].rstrip("/")
+            existing = by_url.get(key)
+            if existing is None:
+                by_url[key] = item
+            else:
+                if not existing.get("summary") and item.get("summary"):
+                    existing["summary"] = item["summary"]
+                if not existing.get("pair_tag") and item.get("pair_tag"):
+                    existing["pair_tag"] = item["pair_tag"]
+                if not existing.get("thumbnail_url") and item.get("thumbnail_url"):
+                    existing["thumbnail_url"] = item["thumbnail_url"]
+                if not existing.get("charts") and item.get("charts"):
+                    existing["charts"] = item["charts"]
+                    existing["has_charts"] = True
 
-        if pair_future is not None:
-            for item in pair_future.result():
-                key = item["url"].rstrip("/")
-                if key not in by_url:
-                    by_url[key] = item
+    if pair_future is not None:
+        for item in pair_future.result():
+            key = item["url"].rstrip("/")
+            if key not in by_url:
+                by_url[key] = item
 
     return {
         "source_id": "fxstreet",
@@ -1209,20 +1581,690 @@ def _extract_fxstreet_article_detail_sync(url: str, fallback_item: dict[str, Any
         "thumbnail_url": base.get("thumbnail_url") or "",
         "has_charts": len(charts) > 0,
     }
-    with _CACHE_LOCK:
-        _ARTICLE_CACHE[url] = (time.monotonic(), detail)
+    _cache_put_article(url, detail)
     return detail
 
 
-def _extract_generic_article_detail_sync(url: str, fallback_item: dict[str, Any] | None = None) -> dict[str, Any]:
+def _cache_put_ttl(
+    cache: dict[str, tuple[Any, ...]],
+    key: str,
+    entry: tuple[Any, ...],
+    ttl_sec: float,
+    max_items: int,
+) -> None:
+    now_mono = time.monotonic()
+    with _CACHE_LOCK:
+        expired = [k for k, v in cache.items() if (now_mono - v[0]) >= ttl_sec]
+        for k in expired:
+            cache.pop(k, None)
+        while len(cache) >= max_items and key not in cache:
+            oldest_key = min(cache.items(), key=lambda kv: kv[1][0])[0]
+            cache.pop(oldest_key, None)
+        cache[key] = entry
+
+
+def _cache_get_article(url: str) -> dict[str, Any] | None:
     now_mono = time.monotonic()
     with _CACHE_LOCK:
         cached = _ARTICLE_CACHE.get(url)
         if cached is not None and (now_mono - cached[0]) < ARTICLE_CACHE_TTL_SEC:
             return dict(cached[1])
+        if cached is not None:
+            _ARTICLE_CACHE.pop(url, None)
+    return None
+
+
+def _cache_put_article(url: str, detail: dict[str, Any]) -> None:
+    _cache_put_ttl(_ARTICLE_CACHE, url, (time.monotonic(), detail), ARTICLE_CACHE_TTL_SEC, ARTICLE_CACHE_MAX_ITEMS)
+
+
+def _extract_clean_paragraphs(
+    body_html: str,
+    *,
+    min_len: int = 20,
+    max_paragraphs: int = 18,
+    max_len: int = 900,
+) -> list[str]:
+    paragraphs: list[str] = []
+    skip_prefixes = (
+        "disclaimer",
+        "risk warning",
+        "share this",
+        "follow us",
+        "the post ",
+        "the information presented is historical",
+        "contact us:",
+        "copyright",
+        "©",
+    )
+    for p_m in re.finditer(r"<p\b[^>]*>(.*?)</p>", body_html, flags=re.DOTALL | re.IGNORECASE):
+        p_txt = _strip_html_text(p_m.group(1), max_len=max_len)
+        if not p_txt or len(p_txt) < min_len:
+            continue
+        low = p_txt.lower()
+        if low.startswith(skip_prefixes):
+            continue
+        if low.startswith("follow ") and "telegram channel" in low:
+            continue
+        paragraphs.append(p_txt)
+        if len(paragraphs) >= max_paragraphs:
+            break
+    return paragraphs
+
+
+def _best_wp_img_url(attrs: str, base_url: str) -> str:
+    srcset_m = re.search(r'\bsrcset=["\']([^"\']+)["\']', attrs, flags=re.IGNORECASE)
+    if srcset_m:
+        best_w = -1
+        best_url = ""
+        for part in srcset_m.group(1).split(","):
+            tokens = part.strip().split()
+            if not tokens:
+                continue
+            cand = html.unescape(tokens[0].strip())
+            width = 0
+            if len(tokens) > 1 and tokens[1].lower().endswith("w"):
+                try:
+                    width = int(tokens[1][:-1])
+                except ValueError:
+                    width = 0
+            if width > best_w and cand:
+                best_w = width
+                best_url = urljoin(base_url, cand)
+        if best_url:
+            return best_url
+    src_m = re.search(r'(?<![:\w-])src=["\']([^"\']+)["\']', attrs, flags=re.IGNORECASE)
+    if src_m:
+        return urljoin(base_url, html.unescape(src_m.group(1).strip()))
+    return ""
+
+
+def _infer_actionforex_category(feed_cat: str, url: str, title: str) -> str:
+    low = f"{url} {title}".lower()
+    if (
+        feed_cat == "analysis"
+        or "/technical-outlook/" in low
+        or "/technical-analysis/" in low
+        or any(k in low for k in ("outlook", "technical", "forecast", "elliott", "wave", "analysis"))
+    ):
+        return "analysis"
+    return "news"
+
+
+def _fetch_actionforex_sync(force_refresh: bool = False) -> dict[str, Any]:
+    by_url: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    def fetch_one(cat_and_url: tuple[str, str]) -> tuple[list[dict[str, Any]] | None, str | None]:
+        feed_cat, feed_url = cat_and_url
+        try:
+            xml_text = _http_get_text(feed_url, timeout=12.0, force_refresh=force_refresh)
+            probe = {"id": "actionforex", "name": "ActionForex", "url": feed_url, "category": "all"}
+            parsed = _parse_generic_rss_or_atom(probe, xml_text)
+            for item in parsed:
+                item["id"] = _make_article_id(item["url"])
+                item["category"] = _infer_actionforex_category(feed_cat, item["url"], item["title"])
+                item["charts"] = []
+                item["has_charts"] = False
+                cached_art = _cache_get_article(item["url"])
+                if cached_art:
+                    item["charts"] = list(cached_art.get("charts") or [])
+                    item["has_charts"] = len(item["charts"]) > 0
+            return parsed, None
+        except Exception as exc:
+            return None, f"{feed_url}: {exc}"
+
+    futs = [_NEWS_HTTP_EXECUTOR.submit(fetch_one, entry) for entry in ACTIONFOREX_RSS_FEEDS]
+    for fut in futs:
+        items, err = fut.result()
+        if err:
+            errors.append(err)
+            continue
+        for item in items or ():
+            key = item["url"].rstrip("/")
+            if key not in by_url:
+                by_url[key] = item
+
+    return {
+        "source_id": "actionforex",
+        "source": "ActionForex",
+        "items": list(by_url.values()),
+        "error": "; ".join(errors) if (errors and not by_url) else None,
+    }
+
+
+def _extract_actionforex_article_detail_sync(
+    url: str,
+    fallback_item: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cached = _cache_get_article(url)
+    if cached is not None:
+        return cached
 
     base = dict(fallback_item or {})
-    if "economies.com" in url.lower():
+    try:
+        raw = _http_get_text(url, timeout=12.0, force_refresh=False)
+    except Exception as exc:
+        return {
+            "id": base.get("id") or _make_article_id(url),
+            "url": url,
+            "title": base.get("title") or "",
+            "source": "ActionForex",
+            "category": base.get("category") or "analysis",
+            "published_utc": base.get("published_utc") or "",
+            "summary": base.get("summary") or "",
+            "paragraphs": [base["summary"]] if base.get("summary") else [],
+            "charts": list(base.get("charts") or []),
+            "thumbnail_url": base.get("thumbnail_url") or "",
+            "has_charts": bool(base.get("charts")),
+            "fetch_error": str(exc),
+        }
+
+    # Isolate main article content container before sidebar/related widgets
+    art_m = re.search(r"<article\b[^>]*>(.*?)</article>", raw, flags=re.DOTALL | re.IGNORECASE)
+    art_html = art_m.group(1) if art_m else raw
+    content_m = re.search(
+        r'<div[^>]+class=["\'][^"\']*\btd-post-content\b[^"\']*["\'][^>]*>(.*)',
+        art_html,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    body_html = content_m.group(1) if content_m else art_html
+    for stop_pat in (
+        r'<div[^>]+class=["\'][^"\']*\b(?:td-post-source-tags|td-author-box-wrap|td_block_related_posts|td-post-sharing|td-a-rec)\b',
+        r"Sponsored\s+Brokers",
+        r"<footer\b",
+    ):
+        stop_m = re.search(stop_pat, body_html, flags=re.IGNORECASE)
+        if stop_m:
+            body_html = body_html[: stop_m.start()]
+
+    paragraphs = _extract_clean_paragraphs(body_html, min_len=20, max_paragraphs=18)
+    charts: list[dict[str, str]] = []
+    seen_charts: set[str] = set()
+    for img_m in re.finditer(r"<img\b([^>]+)>", body_html, flags=re.IGNORECASE):
+        attrs = img_m.group(1)
+        src = _best_wp_img_url(attrs, url)
+        if not src or src in seen_charts or not re.match(r"^https?://", src, flags=re.I):
+            continue
+        low_src = src.lower()
+        low_attrs = attrs.lower()
+        if any(
+            skip in low_src
+            for skip in (
+                "gravatar.com",
+                "aflogo",
+                "/logos/",
+                "/pair-images/",
+                "/resources/data/",
+                "/uploads/2018/",
+                "-324x400.",
+                "nordfx",
+                "thinkmarkets",
+                "quomarkets",
+                "justmarkets",
+                "exness",
+                "icmarkets",
+                "pepperstone",
+                "vantage",
+                "avatrade",
+                "oanda",
+                "avatar",
+                "logo",
+                "icon",
+            )
+        ):
+            continue
+        is_body_chart = (
+            "aligncenter" in low_attrs
+            or "chart" in low_src
+            or ("/wp-content/uploads/202" in low_src and "wp-image-" in low_attrs)
+        )
+        if is_body_chart:
+            alt_m = re.search(r'\balt=["\']([^"\']*)["\']', attrs, flags=re.IGNORECASE)
+            cap = _strip_html_text(alt_m.group(1), max_len=160) if alt_m else ""
+            seen_charts.add(src)
+            charts.append({"url": src, "caption": cap or base.get("title") or "ActionForex Chart"})
+
+    detail = {
+        "id": base.get("id") or _make_article_id(url),
+        "url": url,
+        "title": base.get("title") or "",
+        "source": "ActionForex",
+        "category": base.get("category") or "analysis",
+        "published_utc": base.get("published_utc") or "",
+        "summary": base.get("summary") or (paragraphs[0] if paragraphs else ""),
+        "paragraphs": paragraphs or ([base["summary"]] if base.get("summary") else []),
+        "charts": charts,
+        "thumbnail_url": base.get("thumbnail_url") or "",
+        "has_charts": len(charts) > 0,
+    }
+    _cache_put_article(url, detail)
+    return detail
+
+
+_MARKETPULSE_ACRONYMS: dict[str, str] = {
+    "eurusd": "EUR/USD",
+    "gbpusd": "GBP/USD",
+    "usdjpy": "USD/JPY",
+    "usdchf": "USD/CHF",
+    "usdcad": "USD/CAD",
+    "audusd": "AUD/USD",
+    "nzdusd": "NZD/USD",
+    "eurgbp": "EUR/GBP",
+    "eurjpy": "EUR/JPY",
+    "gbpjpy": "GBP/JPY",
+    "xauusd": "XAU/USD",
+    "xagusd": "XAG/USD",
+    "btcusd": "BTC/USD",
+    "usd": "USD",
+    "eur": "EUR",
+    "gbp": "GBP",
+    "jpy": "JPY",
+    "aud": "AUD",
+    "nzd": "NZD",
+    "cad": "CAD",
+    "chf": "CHF",
+    "fomc": "FOMC",
+    "fed": "Fed",
+    "ecb": "ECB",
+    "boj": "BoJ",
+    "boe": "BoE",
+    "rba": "RBA",
+    "rbnz": "RBNZ",
+    "snb": "SNB",
+    "cpi": "CPI",
+    "ppi": "PPI",
+    "pce": "PCE",
+    "nfp": "NFP",
+    "gdp": "GDP",
+    "pmi": "PMI",
+    "wti": "WTI",
+    "dxy": "DXY",
+    "sp500": "S&P 500",
+    "nasdaq": "Nasdaq",
+    "dow": "Dow",
+    "dax": "DAX",
+    "ftse": "FTSE",
+    "us": "US",
+    "uk": "UK",
+    "ai": "AI",
+    "etf": "ETF",
+}
+
+
+def _humanize_marketpulse_slug(url: str) -> str:
+    slug = url.rstrip("/").rsplit("/", 1)[-1]
+    words = [w for w in slug.split("-") if w]
+    formatted: list[str] = []
+    for i, w in enumerate(words):
+        lw = w.lower()
+        if lw in _MARKETPULSE_ACRONYMS:
+            formatted.append(_MARKETPULSE_ACRONYMS[lw])
+        elif i == 0:
+            formatted.append(w.capitalize())
+        else:
+            formatted.append(w)
+    return " ".join(formatted)
+
+
+def _extract_marketpulse_charts(body_html: str, base_url: str, fallback_title: str) -> list[dict[str, str]]:
+    charts: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for img_m in re.finditer(r"<img\b([^>]+)>", body_html, flags=re.IGNORECASE):
+        attrs = img_m.group(1)
+        src_m = re.search(r'(?<![:\w-])src=["\']([^"\']+)["\']', attrs, flags=re.IGNORECASE)
+        if not src_m:
+            continue
+        src = urljoin(base_url, html.unescape(src_m.group(1).strip()))
+        low_src = src.lower()
+        if not re.match(r"^https?://", src, flags=re.I) or src in seen:
+            continue
+        if any(
+            skip in low_src
+            for skip in (
+                "_profile_",
+                "fill-50x50",
+                "fill-80x80",
+                "fill-1728x270",
+                "gettyimages",
+                "post-hero-bg",
+                "logo",
+                "icon",
+                "avatar",
+            )
+        ):
+            continue
+        alt_m = re.search(r'\balt=["\']([^"\']*)["\']', attrs, flags=re.IGNORECASE)
+        alt_txt = _strip_html_text(alt_m.group(1), max_len=160) if alt_m else ""
+        if (
+            "chart" in low_src
+            or "chart" in alt_txt.lower()
+            or "curve" in low_src
+            or "width-" in low_src
+            or "tradingview" in alt_txt.lower()
+        ):
+            seen.add(src)
+            charts.append({"url": src, "caption": alt_txt or fallback_title or "MarketPulse Chart"})
+    return charts
+
+
+def _fetch_marketpulse_sync(force_refresh: bool = False) -> dict[str, Any]:
+    by_url: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    def fetch_rss() -> tuple[list[dict[str, Any]], str | None]:
+        try:
+            xml_text = _http_get_text(MARKETPULSE_RSS_URL, timeout=12.0, force_refresh=force_refresh)
+            cleaned = xml_text.lstrip("\ufeff \t\r\n")
+            root = ET.fromstring(cleaned)
+            out: list[dict[str, Any]] = []
+            for node in root.iter():
+                if _local_tag(node.tag) != "item":
+                    continue
+                title = link = summary = date_raw = encoded_html = thumb_url = ""
+                for child in node.iter():
+                    tag = _local_tag(child.tag)
+                    txt = "".join(child.itertext()).strip()
+                    if tag == "title" and not title:
+                        title = _strip_html_text(txt, max_len=240)
+                    elif tag == "link" and not link:
+                        link = txt
+                    elif tag in {"pubdate", "published", "updated", "date"} and not date_raw:
+                        date_raw = txt
+                    elif tag == "description" and not summary:
+                        summary = _strip_html_text(txt, max_len=360)
+                    elif tag == "encoded" and not encoded_html:
+                        encoded_html = txt
+                    elif tag in {"content", "thumbnail"}:
+                        mu = str(child.attrib.get("url") or "").strip()
+                        if mu and not thumb_url and "_profile_" not in mu.lower():
+                            thumb_url = mu
+                if not title or not link:
+                    continue
+                pub_ts, date_only = _parse_datetime_utc(date_raw)
+                charts = _extract_marketpulse_charts(encoded_html, link, title) if encoded_html else []
+                paras = _extract_clean_paragraphs(encoded_html, min_len=20, max_paragraphs=18) if encoded_html else []
+                item = {
+                    "id": _make_article_id(link),
+                    "source_id": "marketpulse",
+                    "source": "MarketPulse (OANDA)",
+                    "category": "analysis" if (charts or any(k in title.lower() for k in ("playbook", "breakout", "outlook", "analysis", "technical"))) else "news",
+                    "title": title,
+                    "summary": summary,
+                    "url": link,
+                    "published_ts": pub_ts,
+                    "published_utc": _format_utc(pub_ts, date_only=date_only),
+                    "date_only": date_only,
+                    "charts": charts,
+                    "thumbnail_url": thumb_url,
+                    "has_charts": len(charts) > 0,
+                    "pair_tag": "",
+                    "categories": ["Macro"],
+                }
+                if paras or charts:
+                    _cache_put_article(
+                        link,
+                        {
+                            "id": item["id"],
+                            "url": link,
+                            "title": title,
+                            "source": "MarketPulse (OANDA)",
+                            "category": item["category"],
+                            "published_utc": item["published_utc"],
+                            "summary": summary,
+                            "paragraphs": paras or ([summary] if summary else []),
+                            "charts": charts,
+                            "thumbnail_url": thumb_url,
+                            "has_charts": len(charts) > 0,
+                        },
+                    )
+                out.append(item)
+            return out, None
+        except Exception as exc:
+            return [], f"{MARKETPULSE_RSS_URL}: {exc}"
+
+    def fetch_sitemap(sm_url: str, max_items: int) -> tuple[list[dict[str, Any]], str | None]:
+        try:
+            cap_bytes = 65536 if "sitemap-newsarticles.xml" in sm_url else None
+            xml_text = _http_get_text(sm_url, timeout=14.0, force_refresh=force_refresh, max_bytes=cap_bytes)
+            out: list[dict[str, Any]] = []
+            url_pat = re.compile(r"<url\b[^>]*>(.*?)</url>", flags=re.DOTALL | re.IGNORECASE)
+            for idx, um in enumerate(url_pat.finditer(xml_text)):
+                if idx >= max_items:
+                    break
+                block = um.group(1)
+                loc_m = re.search(r"<loc>(.*?)</loc>", block, flags=re.IGNORECASE)
+                if not loc_m:
+                    continue
+                loc = html.unescape(loc_m.group(1).strip())
+                if "/markets/" not in loc:
+                    continue
+                title_m = re.search(r"<news:title>(.*?)</news:title>", block, flags=re.DOTALL | re.IGNORECASE)
+                date_m = re.search(
+                    r"<(?:news:publication_date|lastmod)>(.*?)</(?:news:publication_date|lastmod)>",
+                    block,
+                    flags=re.IGNORECASE,
+                )
+                title = _strip_html_text(title_m.group(1), max_len=240) if title_m else _humanize_marketpulse_slug(loc)
+                pub_ts, date_only = _parse_datetime_utc(date_m.group(1).strip() if date_m else "")
+                cached_art = _cache_get_article(loc)
+                cached_charts = list(cached_art.get("charts") or []) if cached_art else []
+                cached_summary = str(cached_art.get("summary") or "") if cached_art else ""
+                cat = (
+                    "analysis"
+                    if any(k in f"{title} {loc}".lower() for k in ("analysis", "playbook", "breakout", "outlook", "technical", "forecast"))
+                    else "news"
+                )
+                out.append({
+                    "id": _make_article_id(loc),
+                    "source_id": "marketpulse",
+                    "source": "MarketPulse (OANDA)",
+                    "category": cat,
+                    "title": title,
+                    "summary": cached_summary,
+                    "url": loc,
+                    "published_ts": pub_ts,
+                    "published_utc": _format_utc(pub_ts, date_only=date_only),
+                    "date_only": date_only,
+                    "charts": cached_charts,
+                    "thumbnail_url": cached_art.get("thumbnail_url", "") if cached_art else "",
+                    "has_charts": len(cached_charts) > 0,
+                    "pair_tag": "",
+                    "categories": [cat.capitalize()],
+                })
+            return out, None
+        except Exception as exc:
+            return [], f"{sm_url}: {exc}"
+
+    rss_fut = _NEWS_HTTP_EXECUTOR.submit(fetch_rss)
+    sm_futs = [_NEWS_HTTP_EXECUTOR.submit(fetch_sitemap, sm_url, limit) for sm_url, limit in MARKETPULSE_NEWS_SITEMAPS]
+
+    rss_items, rss_err = rss_fut.result()
+    if rss_err:
+        errors.append(rss_err)
+    for item in rss_items:
+        by_url[item["url"].rstrip("/")] = item
+
+    for fut in sm_futs:
+        sm_items, sm_err = fut.result()
+        if sm_err:
+            errors.append(sm_err)
+            continue
+        for item in sm_items:
+            key = item["url"].rstrip("/")
+            if key not in by_url:
+                by_url[key] = item
+
+    return {
+        "source_id": "marketpulse",
+        "source": "MarketPulse (OANDA)",
+        "items": list(by_url.values()),
+        "error": "; ".join(errors) if (errors and not by_url) else None,
+    }
+
+
+def _extract_marketpulse_article_detail_sync(
+    url: str,
+    fallback_item: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cached = _cache_get_article(url)
+    if cached is not None:
+        return cached
+
+    base = dict(fallback_item or {})
+    try:
+        raw = _http_get_text(url, timeout=12.0, force_refresh=False)
+    except Exception as exc:
+        return {
+            "id": base.get("id") or _make_article_id(url),
+            "url": url,
+            "title": base.get("title") or "",
+            "source": "MarketPulse (OANDA)",
+            "category": base.get("category") or "news",
+            "published_utc": base.get("published_utc") or "",
+            "summary": base.get("summary") or "",
+            "paragraphs": [base["summary"]] if base.get("summary") else [],
+            "charts": list(base.get("charts") or []),
+            "thumbnail_url": base.get("thumbnail_url") or "",
+            "has_charts": bool(base.get("charts")),
+            "fetch_error": str(exc),
+        }
+
+    art_m = re.search(r"<article\b[^>]*>(.*?)</article>", raw, flags=re.DOTALL | re.IGNORECASE)
+    body_html = art_m.group(1) if art_m else raw
+    title = base.get("title") or ""
+    h1_m = re.search(r"<h1[^>]*>(.*?)</h1>", body_html, flags=re.DOTALL | re.IGNORECASE)
+    if h1_m:
+        t = _strip_html_text(h1_m.group(1), max_len=240)
+        if t:
+            title = t
+
+    paragraphs = [
+        p for p in _extract_clean_paragraphs(body_html, min_len=25, max_paragraphs=18)
+        if not re.fullmatch(r"\d{1,2}\s+\w+\s+\d{4}\s+at\s+\d{2}:\d{2}\s+utc", p, flags=re.I)
+    ]
+    charts = _extract_marketpulse_charts(body_html, url, title)
+
+    detail = {
+        "id": base.get("id") or _make_article_id(url),
+        "url": url,
+        "title": title,
+        "source": "MarketPulse (OANDA)",
+        "category": base.get("category") or ("analysis" if charts else "news"),
+        "published_utc": base.get("published_utc") or "",
+        "summary": base.get("summary") or (paragraphs[0] if paragraphs else ""),
+        "paragraphs": paragraphs or ([base["summary"]] if base.get("summary") else []),
+        "charts": charts,
+        "thumbnail_url": base.get("thumbnail_url") or "",
+        "has_charts": len(charts) > 0,
+    }
+    _cache_put_article(url, detail)
+    return detail
+
+
+def _fetch_fxempire_sync(force_refresh: bool = False) -> dict[str, Any]:
+    by_url: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    for cat, feed_url in FXEMPIRE_RSS_FEEDS:
+        try:
+            xml_text = _http_get_text(feed_url, timeout=12.0, force_refresh=force_refresh)
+            probe = {"id": "fxempire", "name": "FX Empire", "url": feed_url, "category": cat}
+            for item in _parse_generic_rss_or_atom(probe, xml_text):
+                item["id"] = _make_article_id(item["url"])
+                item["category"] = "analysis"
+                cached_art = _cache_get_article(item["url"])
+                if cached_art:
+                    item["charts"] = list(cached_art.get("charts") or [])
+                    item["has_charts"] = len(item["charts"]) > 0
+                by_url[item["url"].rstrip("/")] = item
+        except Exception as exc:
+            errors.append(f"{feed_url}: {exc}")
+
+    return {
+        "source_id": "fxempire",
+        "source": "FX Empire",
+        "items": list(by_url.values()),
+        "error": "; ".join(errors) if (errors and not by_url) else None,
+    }
+
+
+def _extract_fxempire_article_detail_sync(
+    url: str,
+    fallback_item: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cached = _cache_get_article(url)
+    if cached is not None:
+        return cached
+
+    base = dict(fallback_item or {})
+    try:
+        raw = _http_get_text(url, timeout=12.0, force_refresh=False)
+    except Exception as exc:
+        return {
+            "id": base.get("id") or _make_article_id(url),
+            "url": url,
+            "title": base.get("title") or "",
+            "source": "FX Empire",
+            "category": base.get("category") or "analysis",
+            "published_utc": base.get("published_utc") or "",
+            "summary": base.get("summary") or "",
+            "paragraphs": [base["summary"]] if base.get("summary") else [],
+            "charts": list(base.get("charts") or []),
+            "thumbnail_url": base.get("thumbnail_url") or "",
+            "has_charts": bool(base.get("charts")),
+            "fetch_error": str(exc),
+        }
+
+    art_m = re.search(r"<article\b[^>]*>(.*?)</article>", raw, flags=re.DOTALL | re.IGNORECASE)
+    body_html = art_m.group(1) if art_m else raw
+    paragraphs = _extract_clean_paragraphs(body_html, min_len=25, max_paragraphs=18)
+
+    charts: list[dict[str, str]] = []
+    seen_charts: set[str] = set()
+    for img_m in re.finditer(r"<img\b([^>]+)>", body_html, flags=re.IGNORECASE):
+        attrs = img_m.group(1)
+        src_m = re.search(r'(?<![:\w-])src=["\']([^"\']+)["\']', attrs, flags=re.IGNORECASE)
+        if not src_m:
+            continue
+        src = urljoin(url, html.unescape(src_m.group(1).strip()))
+        if not re.match(r"^https?://", src, flags=re.I) or src in seen_charts:
+            continue
+        low_src = src.lower()
+        if any(skip in low_src for skip in ("logo", "avatar", "icon", "author", "broker")):
+            continue
+        alt_m = re.search(r'\balt=["\']([^"\']*)["\']', attrs, flags=re.IGNORECASE)
+        alt_txt = _strip_html_text(alt_m.group(1), max_len=160) if alt_m else ""
+        sig = f"{low_src} {alt_txt.lower()}"
+        if "chart" in sig or "tradingview" in sig or "_annotated" in low_src:
+            seen_charts.add(src)
+            charts.append({"url": src, "caption": alt_txt or base.get("title") or "FX Empire Chart"})
+
+    detail = {
+        "id": base.get("id") or _make_article_id(url),
+        "url": url,
+        "title": base.get("title") or "",
+        "source": "FX Empire",
+        "category": base.get("category") or "analysis",
+        "published_utc": base.get("published_utc") or "",
+        "summary": base.get("summary") or (paragraphs[0] if paragraphs else ""),
+        "paragraphs": paragraphs or ([base["summary"]] if base.get("summary") else []),
+        "charts": charts,
+        "thumbnail_url": base.get("thumbnail_url") or "",
+        "has_charts": len(charts) > 0,
+    }
+    _cache_put_article(url, detail)
+    return detail
+
+
+def _extract_generic_article_detail_sync(url: str, fallback_item: dict[str, Any] | None = None) -> dict[str, Any]:
+    cached = _cache_get_article(url)
+    if cached is not None:
+        return cached
+
+    base = dict(fallback_item or {})
+    low_url = url.lower()
+    if "economies.com" in low_url:
         charts = list(base.get("charts") or [])
         thumb = str(base.get("thumbnail_url") or "")
         detail = {
@@ -1241,26 +2283,32 @@ def _extract_generic_article_detail_sync(url: str, fallback_item: dict[str, Any]
         }
         return detail
 
-    if "fxstreet.com" in url.lower():
+    if "fxstreet.com" in low_url:
         return _extract_fxstreet_article_detail_sync(url, fallback_item=base)
+    if "actionforex.com" in low_url:
+        return _extract_actionforex_article_detail_sync(url, fallback_item=base)
+    if "marketpulse.com" in low_url:
+        return _extract_marketpulse_article_detail_sync(url, fallback_item=base)
+    if "fxempire.com" in low_url:
+        return _extract_fxempire_article_detail_sync(url, fallback_item=base)
 
     # Custom source article detail
     try:
         raw = _http_get_text(url, timeout=10.0, force_refresh=False)
         art_m = re.search(r"<article\b[^>]*>(.*?)</article>", raw, flags=re.DOTALL | re.IGNORECASE)
         body_html = art_m.group(1) if art_m else raw
-        paragraphs: list[str] = []
-        for p_m in re.finditer(r"<p\b[^>]*>(.*?)</p>", body_html, flags=re.DOTALL | re.IGNORECASE):
-            p_txt = _strip_html_text(p_m.group(1), max_len=800)
-            if len(p_txt) >= 25:
-                paragraphs.append(p_txt)
-            if len(paragraphs) >= 14:
-                break
+        paragraphs = _extract_clean_paragraphs(body_html, min_len=25, max_paragraphs=14, max_len=800)
         charts = list(base.get("charts") or [])
         seen_urls = {c["url"] for c in charts if isinstance(c, dict) and c.get("url")}
-        for img_m in re.finditer(r'<img[^>]+src=["\']([^"\']+)["\'][^>]*>', body_html, flags=re.IGNORECASE):
-            src = urljoin(url, html.unescape(img_m.group(1).strip()))
-            if src not in seen_urls and ("chart" in src.lower() or "tradingview" in src.lower()):
+        for img_m in re.finditer(r"<img\b([^>]+)>", body_html, flags=re.IGNORECASE):
+            attrs = img_m.group(1)
+            src_m = re.search(r'(?<![:\w-])src=["\']([^"\']+)["\']', attrs, flags=re.IGNORECASE)
+            if not src_m:
+                continue
+            src = urljoin(url, html.unescape(src_m.group(1).strip()))
+            alt_m = re.search(r'\balt=["\']([^"\']*)["\']', attrs, flags=re.IGNORECASE)
+            alt_txt = alt_m.group(1).lower() if alt_m else ""
+            if src not in seen_urls and ("chart" in src.lower() or "tradingview" in src.lower() or "chart" in alt_txt):
                 seen_urls.add(src)
                 charts.append({"url": src, "caption": base.get("title") or "Chart"})
         detail = {
@@ -1276,8 +2324,7 @@ def _extract_generic_article_detail_sync(url: str, fallback_item: dict[str, Any]
             "thumbnail_url": base.get("thumbnail_url") or "",
             "has_charts": len(charts) > 0,
         }
-        with _CACHE_LOCK:
-            _ARTICLE_CACHE[url] = (time.monotonic(), detail)
+        _cache_put_article(url, detail)
         return detail
     except Exception as exc:
         return {
@@ -1296,6 +2343,67 @@ def _extract_generic_article_detail_sync(url: str, fallback_item: dict[str, Any]
         }
 
 
+async def _enrich_analysis_background(items: list[dict[str, Any]]) -> None:
+    try:
+        await asyncio.gather(
+            *(asyncio.to_thread(_extract_generic_article_detail_sync, it["url"], it) for it in items),
+            return_exceptions=True,
+        )
+    except Exception:
+        pass
+    finally:
+        with _CACHE_LOCK:
+            for it in items:
+                _ENRICHING_URLS.discard(str(it.get("url") or ""))
+
+
+def _schedule_background_enrichment(items: list[dict[str, Any]]) -> None:
+    if not items:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    to_run: list[dict[str, Any]] = []
+    with _CACHE_LOCK:
+        for it in items:
+            u = str(it.get("url") or "")
+            if u and u not in _ENRICHING_URLS:
+                _ENRICHING_URLS.add(u)
+                to_run.append(it)
+    if not to_run:
+        return
+    try:
+        task = loop.create_task(_enrich_analysis_background(to_run))
+    except Exception:
+        with _CACHE_LOCK:
+            for it in to_run:
+                _ENRICHING_URLS.discard(str(it.get("url") or ""))
+        return
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
+async def prewarm_feeds() -> None:
+    try:
+        prefs = storage.get_preferences()
+        settings = storage.get_news_settings()
+        symbol = str(prefs.get("symbol") or "EURUSD").strip() or "EURUSD"
+        hours = int(settings.get("default_hours") or 48)
+        await get_news_feed(
+            symbol=symbol,
+            hours=hours,
+            category="all",
+            pair_only=True,
+            limit=40,
+            force_refresh=False,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("News prewarm skipped/failed: %s", exc)
+
+
 async def get_news_feed(
     *,
     symbol: str = "EURUSD",
@@ -1305,16 +2413,25 @@ async def get_news_feed(
     query: str = "",
     limit: int = 40,
     force_refresh: bool = False,
+    symbol_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = storage.get_news_settings()
     enabled_builtins = {b["id"] for b in settings["builtins"] if b["enabled"]}
     enabled_custom = [c for c in settings["custom_sources"] if c["enabled"]]
+    profile = _build_symbol_profile(symbol if pair_only else "", symbol_meta=symbol_meta)
+    resolved_sym = profile.get("alnum") or ""
 
     tasks: list[Any] = []
     if "economies" in enabled_builtins:
         tasks.append(asyncio.to_thread(_fetch_economies_sync, force_refresh))
     if "fxstreet" in enabled_builtins:
-        tasks.append(asyncio.to_thread(_fetch_fxstreet_sync, symbol if pair_only else "", force_refresh))
+        tasks.append(asyncio.to_thread(_fetch_fxstreet_sync, resolved_sym if pair_only else "", force_refresh))
+    if "actionforex" in enabled_builtins:
+        tasks.append(asyncio.to_thread(_fetch_actionforex_sync, force_refresh))
+    if "marketpulse" in enabled_builtins:
+        tasks.append(asyncio.to_thread(_fetch_marketpulse_sync, force_refresh))
+    if "fxempire" in enabled_builtins:
+        tasks.append(asyncio.to_thread(_fetch_fxempire_sync, force_refresh))
     for src in enabled_custom:
         tasks.append(asyncio.to_thread(_fetch_custom_source_sync, src, force_refresh))
 
@@ -1324,7 +2441,6 @@ async def get_news_feed(
     today_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
     cutoff_ts = now_ts - (hours * 3600.0)
     norm_category = category.strip().lower() if category else "all"
-    profile = _build_symbol_profile(symbol if pair_only else "")
 
     errors: list[dict[str, str]] = []
     seen_keys: set[str] = set()
@@ -1377,25 +2493,28 @@ async def get_news_feed(
 
     chosen = [tup[2] for tup in candidates[:limit]]
 
-    # Proactively extract charts for top FXStreet analysis items (fast concurrent + 15m cached)
-    fxs_to_enrich = [
-        it for it in chosen
-        if it.get("source_id") == "fxstreet" and it.get("category") == "analysis" and not it.get("has_charts")
-    ][:6]
-    if fxs_to_enrich:
-        enriched = await asyncio.gather(
-            *(asyncio.to_thread(_extract_fxstreet_article_detail_sync, it["url"], it) for it in fxs_to_enrich),
-            return_exceptions=True,
-        )
-        for it, det in zip(fxs_to_enrich, enriched):
-            if isinstance(det, dict) and not det.get("fetch_error"):
-                if det.get("charts"):
-                    it["charts"] = det["charts"]
+    # Attach already-cached article charts synchronously (zero I/O), and warm uncached top analysis items in background.
+    uncached_to_enrich: list[dict[str, Any]] = []
+    for it in chosen:
+        if (
+            it.get("source_id") in {"fxstreet", "actionforex", "fxempire", "marketpulse"}
+            and it.get("category") == "analysis"
+            and not it.get("has_charts")
+        ):
+            cached_det = _cache_get_article(it["url"])
+            if cached_det is not None:
+                if cached_det.get("charts"):
+                    it["charts"] = cached_det["charts"]
                     it["has_charts"] = True
-                if det.get("summary") and not it.get("summary"):
-                    it["summary"] = det["summary"]
-                if det.get("published_utc"):
-                    it["published_utc"] = det["published_utc"]
+                if cached_det.get("summary") and not it.get("summary"):
+                    it["summary"] = cached_det["summary"]
+                if cached_det.get("published_utc"):
+                    it["published_utc"] = cached_det["published_utc"]
+            elif len(uncached_to_enrich) < 6:
+                uncached_to_enrich.append(dict(it))
+
+    if uncached_to_enrich:
+        _schedule_background_enrichment(uncached_to_enrich)
 
     # Cache indexed items so read_news_article can resolve by id or url
     with _CACHE_LOCK:
@@ -1409,6 +2528,7 @@ async def get_news_feed(
     return {
         "ok": True,
         "symbol": _normalize_symbol(symbol) or None,
+        "resolved_asset": profile.get("asset_label") or resolved_sym or None,
         "hours": hours,
         "category": norm_category,
         "pair_only": pair_only,
@@ -1481,11 +2601,7 @@ def _fetch_image_sync(url: str, fallback_url: str = "") -> tuple[bytes, str]:
                     raise ValueError("Image exceeds maximum allowed size")
                 chunks.append(chunk)
             data = b"".join(chunks)
-            with _CACHE_LOCK:
-                if len(_IMAGE_CACHE) >= IMAGE_CACHE_MAX_ITEMS:
-                    oldest_key = min(_IMAGE_CACHE.items(), key=lambda kv: kv[1][0])[0]
-                    _IMAGE_CACHE.pop(oldest_key, None)
-                _IMAGE_CACHE[url] = (time.monotonic(), data, ct)
+            _cache_put_ttl(_IMAGE_CACHE, url, (time.monotonic(), data, ct), IMAGE_CACHE_TTL_SEC, IMAGE_CACHE_MAX_ITEMS)
             return data, ct
         except Exception as exc:
             last_err = exc

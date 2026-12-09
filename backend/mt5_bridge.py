@@ -9,9 +9,16 @@ from datetime import datetime, timezone
 from typing import Any
 
 import MetaTrader5 as mt5
+import numpy as np
 import psutil
 
 import storage
+from timeframes import (
+    NATIVE_TIMEFRAME_MAP,
+    TimeframeSpec,
+    bucket_server_seconds,
+    parse_timeframe,
+)
 
 # MT4 uses 32-bit terminal.exe and does not support the MetaTrader5 Python IPC bridge.
 MT5_EXE_NAMES = {"terminal64.exe"}
@@ -42,16 +49,7 @@ def _validate_terminal_path(terminal_path: str) -> tuple[str, str]:
         )
     return raw_path, os.path.normcase(os.path.abspath(raw_path))
 
-TIMEFRAME_MAP: dict[str, int] = {
-    "1m": mt5.TIMEFRAME_M1,
-    "5m": mt5.TIMEFRAME_M5,
-    "15m": mt5.TIMEFRAME_M15,
-    "30m": mt5.TIMEFRAME_M30,
-    "1h": mt5.TIMEFRAME_H1,
-    "4h": mt5.TIMEFRAME_H4,
-    "1D": mt5.TIMEFRAME_D1,
-    "1W": mt5.TIMEFRAME_W1,
-}
+TIMEFRAME_MAP: dict[str, int] = dict(NATIVE_TIMEFRAME_MAP)
 
 ACCOUNT_MODE_MAP: dict[int, str] = {
     0: "Demo",
@@ -73,16 +71,31 @@ DEAL_REASON_MAP: dict[int, str] = {
 }
 
 
+_NY17_DST_BOUNDS_MS: dict[int, tuple[int, int]] = {}
+
+
+def _ny17_dst_bounds_ms(year: int) -> tuple[int, int]:
+    cached = _NY17_DST_BOUNDS_MS.get(year)
+    if cached is not None:
+        return cached
+    mar1 = datetime(year, 3, 1, tzinfo=timezone.utc)
+    dst_start_ms = int(
+        datetime(year, 3, 1 + ((6 - mar1.weekday()) % 7) + 7, 7, 0, tzinfo=timezone.utc).timestamp() * 1000
+    )
+    nov1 = datetime(year, 11, 1, tzinfo=timezone.utc)
+    dst_end_ms = int(
+        datetime(year, 11, 1 + ((6 - nov1.weekday()) % 7), 6, 0, tzinfo=timezone.utc).timestamp() * 1000
+    )
+    bounds = (dst_start_ms, dst_end_ms)
+    _NY17_DST_BOUNDS_MS[year] = bounds
+    return bounds
+
+
 def _expected_ny17_offset_ms(utc_ms: float) -> int:
     """Return NY 17:00 rollover (EET/EEST) MT5 server UTC offset in ms (UTC+2/+3)."""
-    dt = datetime.fromtimestamp(utc_ms / 1000.0, tz=timezone.utc)
-    year = dt.year
-    # US Eastern DST starts 2nd Sunday of March at 07:00 UTC and ends 1st Sunday of November at 06:00 UTC.
-    mar1 = datetime(year, 3, 1, tzinfo=timezone.utc)
-    dst_start = datetime(year, 3, 1 + ((6 - mar1.weekday()) % 7) + 7, 7, 0, tzinfo=timezone.utc)
-    nov1 = datetime(year, 11, 1, tzinfo=timezone.utc)
-    dst_end = datetime(year, 11, 1 + ((6 - nov1.weekday()) % 7), 6, 0, tzinfo=timezone.utc)
-    return (3 if dst_start <= dt < dst_end else 2) * 3_600_000
+    year = time.gmtime(utc_ms / 1000.0).tm_year
+    dst_start_ms, dst_end_ms = _ny17_dst_bounds_ms(year)
+    return 10_800_000 if dst_start_ms <= utc_ms < dst_end_ms else 7_200_000
 
 
 def _server_ms_to_utc_ms(server_ms: int, fixed_offset_ms: int | None = None) -> int:
@@ -105,8 +118,11 @@ def _utc_ms_to_server_ms(utc_ms: int, fixed_offset_ms: int | None = None) -> int
 
 
 def _is_intraday_tf(tf: str) -> bool:
-    """Daily/weekly bars in Vela are calendar dates anchored at 00:00 UTC across all timezones."""
-    return tf not in ("1D", "1W")
+    """Daily/weekly/monthly bars in Vela are calendar dates anchored at 00:00 UTC across all timezones."""
+    spec = parse_timeframe(tf)
+    if spec is not None:
+        return spec.is_intraday
+    return tf not in ("1D", "1W", "1M")
 
 
 def _extract_tick_ms(tick: Any) -> int:
@@ -202,7 +218,10 @@ class RawChartingMT5Bridge:
         self._initialized = False
         self._selected_symbols: set[str] = set()
         self._symbol_aliases: dict[str, str] = {}
+        self._symbol_meta_cache: dict[str, dict[str, str]] = {}
         self._d1_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._rates_cache: dict[tuple[str, int], tuple[float, int, Any]] = {}
+        self._sec_poll_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._current_server: str = ""
         self._detected_offset_ms: int | None = None
         self._chart_requests_pending = 0
@@ -320,7 +339,10 @@ class RawChartingMT5Bridge:
             self._initialized = False
         self._selected_symbols.clear()
         self._symbol_aliases.clear()
+        self._symbol_meta_cache.clear()
         self._d1_cache.clear()
+        self._rates_cache.clear()
+        self._sec_poll_cache.clear()
         self._reset_server_clock()
 
     def _resolve_target_terminal_sync(self, *, reset_if_missing: bool = False) -> tuple[dict[str, Any] | None, str]:
@@ -471,10 +493,26 @@ class RawChartingMT5Bridge:
         return self._verify_terminal_identity()
 
     def _probe_market_watch_tick_ms_sync(self) -> int:
-        """Read the freshest tick timestamp among visible Market Watch symbols without selecting new ones."""
-        best_sym: str | None = None
-        best_sec = 0
+        """Read the freshest tick timestamp among visible Market Watch symbols without blocking on full symbol scans."""
+        best_ms = 0
         try:
+            fast_candidates: list[str] = []
+            for s in self._selected_symbols:
+                if s not in fast_candidates:
+                    fast_candidates.append(s)
+            for s in storage.get_watchlist()[:6]:
+                if s not in fast_candidates:
+                    fast_candidates.append(s)
+            for sym in fast_candidates[:6]:
+                tick = mt5.symbol_info_tick(sym)
+                t_ms = _extract_tick_ms(tick)
+                if t_ms > best_ms:
+                    best_ms = t_ms
+            if best_ms > 0:
+                return best_ms
+
+            best_sym: str | None = None
+            best_sec = 0
             for s in mt5.symbols_get() or ():
                 if not getattr(s, "visible", False):
                     continue
@@ -487,9 +525,10 @@ class RawChartingMT5Bridge:
                 t_ms = _extract_tick_ms(tick)
                 if t_ms > 0:
                     return t_ms
+            return best_sec * 1000 if best_sec > 0 else 0
         except Exception:
             pass
-        return best_sec * 1000 if best_sec > 0 else 0
+        return best_ms
 
     def _update_server_clock_sync(
         self,
@@ -752,6 +791,66 @@ class RawChartingMT5Bridge:
         storage.save_terminal_settings(default_terminal_path=resolved)
         return self.list_terminals_sync()
 
+    def _record_symbol_meta(self, info: Any, *keys: str) -> dict[str, str]:
+        meta = {
+            "symbol": str(getattr(info, "name", "") or ""),
+            "description": str(getattr(info, "description", "") or ""),
+            "currency_base": str(getattr(info, "currency_base", "") or ""),
+            "currency_profit": str(getattr(info, "currency_profit", "") or ""),
+            "path": str(getattr(info, "path", "") or ""),
+        }
+        for k in (meta["symbol"], *keys):
+            up = str(k or "").strip().upper()
+            if up:
+                if up not in self._symbol_meta_cache and len(self._symbol_meta_cache) >= 256:
+                    self._symbol_meta_cache.pop(next(iter(self._symbol_meta_cache)), None)
+                self._symbol_meta_cache[up] = meta
+        if len(self._symbol_aliases) > 512:
+            self._symbol_aliases.pop(next(iter(self._symbol_aliases)), None)
+        return meta
+
+    def get_cached_symbol_meta(self, symbol: str) -> dict[str, str] | None:
+        up = str(symbol or "").strip().upper()
+        if not up:
+            return None
+        direct = self._symbol_meta_cache.get(up)
+        if direct is not None:
+            return dict(direct)
+        aliased = self._symbol_aliases.get(symbol.strip())
+        if aliased:
+            cached = self._symbol_meta_cache.get(aliased.upper())
+            if cached is not None:
+                return dict(cached)
+        return None
+
+    def get_symbol_meta_sync(self, symbol: str) -> dict[str, str] | None:
+        cached = self.get_cached_symbol_meta(symbol)
+        if cached is not None:
+            return cached
+        if not self._initialized:
+            return None
+        info = self._find_broker_symbol_sync(symbol)
+        if info is None:
+            return None
+        return self.get_cached_symbol_meta(info.name)
+
+    async def get_symbol_meta_for_news(
+        self,
+        symbol: str,
+        *,
+        allow_ipc: bool = True,
+    ) -> dict[str, str] | None:
+        """Resolve MT5 symbol description/currencies from cache, or once over IPC when allowed."""
+        cached = self.get_cached_symbol_meta(symbol)
+        if cached is not None:
+            return cached
+        if not allow_ipc or not self._initialized:
+            return None
+        try:
+            return await self.run(self.get_symbol_meta_sync, symbol)
+        except Exception:
+            return None
+
     def _find_broker_symbol_sync(self, symbol: str) -> Any:
         sym = symbol.strip()
         if not sym:
@@ -761,11 +860,13 @@ class RawChartingMT5Bridge:
         if aliased:
             info = mt5.symbol_info(aliased)
             if info is not None:
+                self._record_symbol_meta(info, sym)
                 return info
 
         info = mt5.symbol_info(sym)
         if info is not None:
             self._symbol_aliases[sym] = info.name
+            self._record_symbol_meta(info, sym)
             return info
 
         all_syms = mt5.symbols_get() or ()
@@ -784,6 +885,7 @@ class RawChartingMT5Bridge:
 
         if exact_ci is not None:
             self._symbol_aliases[sym] = exact_ci.name
+            self._record_symbol_meta(exact_ci, sym)
             return exact_ci
 
         if candidates:
@@ -796,6 +898,7 @@ class RawChartingMT5Bridge:
             )
             chosen = candidates[0]
             self._symbol_aliases[sym] = chosen.name
+            self._record_symbol_meta(chosen, sym)
             return chosen
 
         return None
@@ -976,6 +1079,222 @@ class RawChartingMT5Bridge:
             "volume": real_vol if real_vol > 0 else tick_vol,
         }
 
+    def _aggregate_rates_to_bars(self, rates: Any, spec: TimeframeSpec) -> list[dict[str, Any]]:
+        if rates is None or len(rates) == 0:
+            return []
+
+        t_list = rates["time"].tolist()
+        o_list = rates["open"].tolist()
+        h_list = rates["high"].tolist()
+        l_list = rates["low"].tolist()
+        c_list = rates["close"].tolist()
+        tv_list = rates["tick_volume"].tolist()
+        rv_list = rates["real_volume"].tolist()
+
+        buckets: dict[int, list[Any]] = {}
+        if spec.unit in ("m", "h"):
+            step_sec = spec.seconds
+            for srv_sec, open_p, high_p, low_p, close_p, tv, rv in zip(
+                t_list, o_list, h_list, l_list, c_list, tv_list, rv_list
+            ):
+                b_srv_sec = srv_sec - ((srv_sec % 86400) % step_sec)
+                vol = rv if rv > 0 else tv
+                cur = buckets.get(b_srv_sec)
+                if cur is None:
+                    buckets[b_srv_sec] = [b_srv_sec, open_p, high_p, low_p, close_p, vol]
+                else:
+                    if high_p > cur[2]:
+                        cur[2] = high_p
+                    if low_p < cur[3]:
+                        cur[3] = low_p
+                    cur[4] = close_p
+                    cur[5] += vol
+        else:
+            for srv_sec, open_p, high_p, low_p, close_p, tv, rv in zip(
+                t_list, o_list, h_list, l_list, c_list, tv_list, rv_list
+            ):
+                b_srv_sec = bucket_server_seconds(srv_sec, spec)
+                vol = rv if rv > 0 else tv
+                cur = buckets.get(b_srv_sec)
+                if cur is None:
+                    buckets[b_srv_sec] = [b_srv_sec, open_p, high_p, low_p, close_p, vol]
+                else:
+                    if high_p > cur[2]:
+                        cur[2] = high_p
+                    if low_p < cur[3]:
+                        cur[3] = low_p
+                    cur[4] = close_p
+                    cur[5] += vol
+
+        ordered = sorted(buckets.values(), key=lambda b: b[0])
+        if spec.is_intraday:
+            fixed_offset = self._active_fixed_offset_ms()
+            return [
+                {
+                    "time": _server_ms_to_utc_ms(b[0] * 1000, fixed_offset_ms=fixed_offset),
+                    "open": float(b[1]),
+                    "high": float(b[2]),
+                    "low": float(b[3]),
+                    "close": float(b[4]),
+                    "volume": int(b[5]),
+                }
+                for b in ordered
+            ]
+        return [
+            {
+                "time": b[0] * 1000,
+                "open": float(b[1]),
+                "high": float(b[2]),
+                "low": float(b[3]),
+                "close": float(b[4]),
+                "volume": int(b[5]),
+            }
+            for b in ordered
+        ]
+
+    def _aggregate_ticks_to_seconds_bars(
+        self,
+        ticks: Any,
+        spec: TimeframeSpec,
+        chart_mode: int,
+    ) -> list[dict[str, Any]]:
+        if ticks is None or len(ticks) == 0:
+            return []
+        names = set(getattr(ticks.dtype, "names", ()) or ())
+        has_msc = "time_msc" in names
+        has_vol_real = "volume_real" in names
+        has_vol = "volume" in names
+        has_bid = "bid" in names
+        has_last = "last" in names
+        has_ask = "ask" in names
+        n = len(ticks)
+        step_ms = spec.seconds * 1000
+
+        bid = ticks["bid"].astype(np.float64, copy=False) if has_bid else np.zeros(n, dtype=np.float64)
+        last = ticks["last"].astype(np.float64, copy=False) if has_last else np.zeros(n, dtype=np.float64)
+        ask = ticks["ask"].astype(np.float64, copy=False) if has_ask else np.zeros(n, dtype=np.float64)
+        if chart_mode == 1:
+            prices = np.where(last > 0, last, np.where(bid > 0, bid, ask))
+        else:
+            prices = np.where(bid > 0, bid, np.where(last > 0, last, ask))
+
+        valid_mask = prices > 0
+        if not np.any(valid_mask):
+            return []
+        if not np.all(valid_mask):
+            ticks = ticks[valid_mask]
+            prices = prices[valid_mask]
+            n = len(prices)
+
+        t_sec_ms = ticks["time"].astype(np.int64, copy=False) * 1000
+        if has_msc:
+            msc = ticks["time_msc"].astype(np.int64, copy=False)
+            srv_ms_arr = np.where(msc > 0, msc, t_sec_ms)
+        else:
+            srv_ms_arr = t_sec_ms
+        bucket_arr = (srv_ms_arr // step_ms) * step_ms
+
+        if has_vol_real:
+            vr = ticks["volume_real"].astype(np.int64, copy=False)
+            vt = ticks["volume"].astype(np.int64, copy=False) if has_vol else np.zeros(n, dtype=np.int64)
+            vol_arr = np.where(vr > 0, vr, np.where(vt > 0, vt, 1))
+        elif has_vol:
+            vt = ticks["volume"].astype(np.int64, copy=False)
+            vol_arr = np.where(vt > 0, vt, 1)
+        else:
+            vol_arr = np.ones(n, dtype=np.int64)
+
+        buckets: dict[int, list[Any]] = {}
+        for b_srv_ms, price, vol in zip(bucket_arr.tolist(), prices.tolist(), vol_arr.tolist()):
+            cur = buckets.get(b_srv_ms)
+            if cur is None:
+                buckets[b_srv_ms] = [b_srv_ms, price, price, price, price, vol]
+            else:
+                if price > cur[2]:
+                    cur[2] = price
+                if price < cur[3]:
+                    cur[3] = price
+                cur[4] = price
+                cur[5] += vol
+
+        fixed_offset = self._active_fixed_offset_ms()
+        ordered = sorted(buckets.values(), key=lambda b: b[0])
+        return [
+            {
+                "time": _server_ms_to_utc_ms(b[0], fixed_offset_ms=fixed_offset),
+                "open": float(b[1]),
+                "high": float(b[2]),
+                "low": float(b[3]),
+                "close": float(b[4]),
+                "volume": int(b[5]),
+            }
+            for b in ordered
+        ]
+
+    def _get_seconds_bars_sync(
+        self,
+        symbol: str,
+        actual_symbol: str,
+        info: Any,
+        spec: TimeframeSpec,
+        safe_count: int,
+        to_ms: int | None,
+        primary_seq: int | None,
+    ) -> dict[str, Any]:
+        chart_mode = int(getattr(info, "chart_mode", 0) or 0)
+        if to_ms is not None:
+            target_to_ms = int(to_ms)
+            end_srv_ms = self._utc_ms_to_server_ms(target_to_ms) + spec.seconds * 1000
+        else:
+            tick = mt5.symbol_info_tick(actual_symbol)
+            tick_ms = _extract_tick_ms(tick)
+            end_srv_ms = (
+                tick_ms + 60_000
+                if tick_ms > 0
+                else self._utc_ms_to_server_ms(int(time.time() * 1000)) + 60_000
+            )
+            target_to_ms = None
+
+        base_span_ms = max(int(safe_count * spec.seconds * 1000 * 1.5), 600_000)
+        span_candidates = [
+            min(86_400_000 * 3, base_span_ms),
+            min(86_400_000 * 3, max(base_span_ms * 4, 14_400_000)),
+            86_400_000 * 3,
+        ]
+        # Deduplicate preserving order
+        seen_spans: list[int] = []
+        for sp in span_candidates:
+            if sp not in seen_spans:
+                seen_spans.append(sp)
+
+        bars: list[dict[str, Any]] = []
+        for idx, span_ms in enumerate(seen_spans):
+            if primary_seq is not None and primary_seq != self._primary_bars_seq:
+                raise RawChartingMT5Error("SUPERSEDED", "Superseded by newer chart request.")
+            start_srv_ms = max(0, end_srv_ms - span_ms)
+            dt_from = datetime.fromtimestamp(start_srv_ms / 1000.0, tz=timezone.utc)
+            dt_to = datetime.fromtimestamp(end_srv_ms / 1000.0, tz=timezone.utc)
+            ticks = mt5.copy_ticks_range(actual_symbol, dt_from, dt_to, mt5.COPY_TICKS_ALL)
+            if ticks is None and idx == 0:
+                time.sleep(0.12)
+                ticks = mt5.copy_ticks_range(actual_symbol, dt_from, dt_to, mt5.COPY_TICKS_ALL)
+            if ticks is not None and len(ticks) > 0:
+                bars = self._aggregate_ticks_to_seconds_bars(ticks, spec, chart_mode)
+                if target_to_ms is not None:
+                    bars = [b for b in bars if b["time"] <= target_to_ms]
+                if len(bars) >= min(safe_count, 20) or len(ticks) >= 200_000:
+                    break
+
+        if len(bars) > safe_count:
+            bars = bars[-safe_count:]
+        return {
+            "symbol": symbol,
+            "resolved_symbol": actual_symbol,
+            "tf": spec.id,
+            "digits": int(info.digits),
+            "bars": bars,
+        }
+
     def get_bars_sync(
         self,
         symbol: str,
@@ -987,20 +1306,41 @@ class RawChartingMT5Bridge:
         if primary_seq is not None and primary_seq != self._primary_bars_seq:
             raise RawChartingMT5Error("SUPERSEDED", "Superseded by newer chart request.")
         self._ensure_connected_sync()
-        if tf not in TIMEFRAME_MAP:
+        spec = parse_timeframe(tf)
+        if spec is None:
             raise RawChartingMT5Error("INVALID_TIMEFRAME", f"Unsupported timeframe '{tf}'.")
         info = self._ensure_symbol_selected_sync(symbol)
         actual_symbol = info.name
         if primary_seq is not None and primary_seq != self._primary_bars_seq:
             raise RawChartingMT5Error("SUPERSEDED", "Superseded by newer chart request.")
         safe_count = max(1, min(int(count), 50000))
-        is_intraday = _is_intraday_tf(tf)
+
+        if spec.unit == "s":
+            return self._get_seconds_bars_sync(
+                symbol=symbol,
+                actual_symbol=actual_symbol,
+                info=info,
+                spec=spec,
+                safe_count=safe_count,
+                to_ms=to_ms,
+                primary_seq=primary_seq,
+            )
+
+        is_intraday = spec.is_intraday
+        tf_val = spec.mt5_timeframe if spec.is_native else spec.base_mt5
+        assert tf_val is not None
+        fetch_count = (
+            safe_count
+            if spec.is_native
+            else min(50000, max(safe_count * spec.ratio + spec.ratio * 4, spec.ratio * 6))
+        )
 
         if to_ms is not None:
-            tf_val = TIMEFRAME_MAP[tf]
             target_to_ms = int(to_ms)
-            query_ms = self._utc_ms_to_server_ms(target_to_ms) if is_intraday else target_to_ms
-            dt = datetime.fromtimestamp(query_ms / 1000.0, tz=timezone.utc)
+            base_query_ms = self._utc_ms_to_server_ms(target_to_ms) if is_intraday else target_to_ms
+            if not spec.is_native:
+                base_query_ms += spec.seconds * 1000
+            dt = datetime.fromtimestamp(base_query_ms / 1000.0, tz=timezone.utc)
 
             def _has_older_rate(cand: Any) -> bool:
                 if cand is None or len(cand) == 0:
@@ -1015,13 +1355,13 @@ class RawChartingMT5Bridge:
                     for r in cand
                 )
 
-            rates = mt5.copy_rates_from(actual_symbol, tf_val, dt, safe_count)
+            rates = mt5.copy_rates_from(actual_symbol, tf_val, dt, fetch_count)
             # Cold historical scroll-back beyond MT5's local disk cache triggers an async server download;
             # briefly retry when MT5 returns None/empty or only the boundary bar at `to_ms`.
             if not _has_older_rate(rates):
                 for _ in range(4):
                     time.sleep(0.15)
-                    candidate = mt5.copy_rates_from(actual_symbol, tf_val, dt, safe_count)
+                    candidate = mt5.copy_rates_from(actual_symbol, tf_val, dt, fetch_count)
                     if candidate is not None and len(candidate) > 0:
                         rates = candidate
                         if _has_older_rate(candidate):
@@ -1031,49 +1371,95 @@ class RawChartingMT5Bridge:
                 return {
                     "symbol": symbol,
                     "resolved_symbol": actual_symbol,
-                    "tf": tf,
+                    "tf": spec.id,
                     "digits": int(info.digits),
                     "bars": [],
                 }
         else:
-            tf_val = TIMEFRAME_MAP[tf]
-            rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, safe_count)
-            # Cold symbols just added to Market Watch often need a short beat for MT5 to sync initial bars.
-            if rates is None or len(rates) == 0:
-                probe_count = min(safe_count, 150)
-                for attempt in range(5):
-                    if primary_seq is not None and primary_seq != self._primary_bars_seq:
-                        raise RawChartingMT5Error("SUPERSEDED", "Superseded by newer chart request.")
-                    time.sleep(0.12)
-                    rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, safe_count)
-                    if rates is not None and len(rates) > 0:
-                        break
-                    if probe_count < safe_count and attempt >= 2:
-                        probe_rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, probe_count)
-                        if probe_rates is not None and len(probe_rates) > 0:
-                            rates = probe_rates
-                            break
-            if rates is None:
-                err = mt5.last_error()
-                raise RawChartingMT5Error("RATES_UNAVAILABLE", f"Failed to fetch bars for {actual_symbol} ({tf}): {err}")
+            now_mono = time.monotonic()
+            rates = None
+            if not spec.is_native:
+                cache_entry = self._rates_cache.get((actual_symbol, tf_val))
+                if (
+                    cache_entry is not None
+                    and (now_mono - cache_entry[0]) < 1.5
+                    and cache_entry[1] >= fetch_count
+                ):
+                    cached_rates = cache_entry[2]
+                    rates = cached_rates[-fetch_count:] if len(cached_rates) > fetch_count else cached_rates
 
-        bars = [
-            {
-                "time": self._server_ms_to_utc_ms(int(t) * 1000) if is_intraday else int(t) * 1000,
-                "open": float(o),
-                "high": float(h),
-                "low": float(l),
-                "close": float(c),
-                "volume": int(rv) if int(rv) > 0 else int(tv),
-            }
-            for t, o, h, l, c, tv, _sp, rv in rates
-        ]
+            if rates is None:
+                rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, fetch_count)
+                # Cold symbols just added to Market Watch often need a short beat for MT5 to sync initial bars.
+                if rates is None or len(rates) == 0:
+                    probe_count = min(fetch_count, 150)
+                    for attempt in range(5):
+                        if primary_seq is not None and primary_seq != self._primary_bars_seq:
+                            raise RawChartingMT5Error("SUPERSEDED", "Superseded by newer chart request.")
+                        time.sleep(0.12)
+                        rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, fetch_count)
+                        if rates is not None and len(rates) > 0:
+                            break
+                        if probe_count < fetch_count and attempt >= 2:
+                            probe_rates = mt5.copy_rates_from_pos(actual_symbol, tf_val, 0, probe_count)
+                            if probe_rates is not None and len(probe_rates) > 0:
+                                rates = probe_rates
+                                break
+                if rates is None:
+                    err = mt5.last_error()
+                    raise RawChartingMT5Error("RATES_UNAVAILABLE", f"Failed to fetch bars for {actual_symbol} ({spec.id}): {err}")
+                if not spec.is_native and len(rates) > 0:
+                    if len(self._rates_cache) >= 24:
+                        oldest_k = min(self._rates_cache.items(), key=lambda kv: kv[1][0])[0]
+                        self._rates_cache.pop(oldest_k, None)
+                    self._rates_cache[(actual_symbol, tf_val)] = (time.monotonic(), fetch_count, rates)
+
+        if spec.is_native:
+            fixed_offset = self._active_fixed_offset_ms()
+            t_list = rates["time"].tolist()
+            o_list = rates["open"].tolist()
+            h_list = rates["high"].tolist()
+            l_list = rates["low"].tolist()
+            c_list = rates["close"].tolist()
+            tv_list = rates["tick_volume"].tolist()
+            rv_list = rates["real_volume"].tolist()
+            if is_intraday:
+                bars = [
+                    {
+                        "time": _server_ms_to_utc_ms(t * 1000, fixed_offset_ms=fixed_offset),
+                        "open": float(o),
+                        "high": float(h),
+                        "low": float(l),
+                        "close": float(c),
+                        "volume": int(rv) if rv > 0 else int(tv),
+                    }
+                    for t, o, h, l, c, tv, rv in zip(t_list, o_list, h_list, l_list, c_list, tv_list, rv_list)
+                ]
+            else:
+                bars = [
+                    {
+                        "time": t * 1000,
+                        "open": float(o),
+                        "high": float(h),
+                        "low": float(l),
+                        "close": float(c),
+                        "volume": int(rv) if rv > 0 else int(tv),
+                    }
+                    for t, o, h, l, c, tv, rv in zip(t_list, o_list, h_list, l_list, c_list, tv_list, rv_list)
+                ]
+        else:
+            bars = self._aggregate_rates_to_bars(rates, spec)
+            if len(rates) >= fetch_count and len(bars) > 1:
+                bars = bars[1:]
+
         if to_ms is not None:
             bars = [b for b in bars if b["time"] <= to_ms]
+        if len(bars) > safe_count:
+            bars = bars[-safe_count:]
         return {
             "symbol": symbol,
             "resolved_symbol": actual_symbol,
-            "tf": tf,
+            "tf": spec.id,
             "digits": int(info.digits),
             "bars": bars,
         }
@@ -1121,23 +1507,117 @@ class RawChartingMT5Bridge:
 
         chart_updates: dict[tuple[str, str], dict[str, Any]] = {}
         for symbol, tf in chart_targets:
-            if tf not in TIMEFRAME_MAP:
+            spec = parse_timeframe(tf)
+            if spec is None:
                 continue
             try:
                 info = self._ensure_symbol_selected_sync(symbol)
                 actual_symbol = info.name
-                rates = mt5.copy_rates_from_pos(actual_symbol, TIMEFRAME_MAP[tf], 0, 2)
                 tick = mt5.symbol_info_tick(actual_symbol)
                 tick_ms = _extract_tick_ms(tick)
                 if tick_ms > max_tick_ms:
                     max_tick_ms = tick_ms
-                if rates is None or len(rates) == 0:
-                    continue
-                is_intraday = _is_intraday_tf(tf)
-                bars = [self._format_rate(r, is_intraday=is_intraday) for r in rates]
+                chart_mode = int(getattr(info, "chart_mode", 0) or 0)
                 live_price = None
                 if tick is not None:
-                    live_price = float(tick.bid if tick.bid > 0 else (tick.last if tick.last > 0 else 0.0))
+                    if chart_mode == 1 and float(getattr(tick, "last", 0.0) or 0.0) > 0:
+                        live_price = float(tick.last)
+                    else:
+                        live_price = float(tick.bid if tick.bid > 0 else (tick.last if tick.last > 0 else 0.0))
+
+                raw_tick_ms = tick_ms if tick_ms > 0 else (int(tick.time) * 1000 if tick is not None else 0)
+
+                if spec.unit == "s":
+                    anchor_srv_ms = (
+                        raw_tick_ms
+                        if raw_tick_ms > 0
+                        else self._utc_ms_to_server_ms(int(time.time() * 1000))
+                    )
+                    sec_key = (actual_symbol, spec.id)
+                    sec_state = self._sec_poll_cache.get(sec_key)
+                    if sec_state is None:
+                        lookback_ms = max(spec.seconds * 4, 60) * 1000
+                    else:
+                        lookback_ms = max(spec.seconds * 2, 12) * 1000
+                    dt_from = datetime.fromtimestamp(max(0, anchor_srv_ms - lookback_ms) / 1000.0, tz=timezone.utc)
+                    dt_to = datetime.fromtimestamp((anchor_srv_ms + 60_000) / 1000.0, tz=timezone.utc)
+                    ticks = mt5.copy_ticks_range(actual_symbol, dt_from, dt_to, mt5.COPY_TICKS_ALL)
+                    fresh_bars = self._aggregate_ticks_to_seconds_bars(ticks, spec, chart_mode)
+                    if sec_state is not None and fresh_bars:
+                        merged_map = {b["time"]: b for b in sec_state.get("bars", [])}
+                        for b in fresh_bars:
+                            merged_map[b["time"]] = b
+                        bars = sorted(merged_map.values(), key=lambda b: b["time"])[-2:]
+                    elif fresh_bars:
+                        bars = fresh_bars[-2:]
+                    else:
+                        bars = list(sec_state.get("bars", []))[-2:] if sec_state else []
+                    if bars:
+                        if sec_key not in self._sec_poll_cache and len(self._sec_poll_cache) >= 24:
+                            self._sec_poll_cache.pop(next(iter(self._sec_poll_cache)), None)
+                        self._sec_poll_cache[sec_key] = {"bars": bars}
+                    if live_price and live_price > 0 and raw_tick_ms > 0:
+                        step_ms = spec.seconds * 1000
+                        tick_bucket_utc = self._server_ms_to_utc_ms((raw_tick_ms // step_ms) * step_ms)
+                        if not bars:
+                            bars = [{
+                                "time": tick_bucket_utc,
+                                "open": live_price,
+                                "high": live_price,
+                                "low": live_price,
+                                "close": live_price,
+                                "volume": 1,
+                            }]
+                        elif tick_bucket_utc > bars[-1]["time"]:
+                            bars = [
+                                bars[-1],
+                                {
+                                    "time": tick_bucket_utc,
+                                    "open": live_price,
+                                    "high": live_price,
+                                    "low": live_price,
+                                    "close": live_price,
+                                    "volume": 1,
+                                },
+                            ]
+                    if not bars:
+                        continue
+                elif spec.is_native:
+                    assert spec.mt5_timeframe is not None
+                    rates = mt5.copy_rates_from_pos(actual_symbol, spec.mt5_timeframe, 0, 2)
+                    if rates is None or len(rates) == 0:
+                        continue
+                    bars = [self._format_rate(r, is_intraday=spec.is_intraday) for r in rates]
+                else:
+                    assert spec.base_mt5 is not None
+                    poll_count = min(500, max(12, spec.ratio * 2 + 4))
+                    rates = mt5.copy_rates_from_pos(actual_symbol, spec.base_mt5, 0, poll_count)
+                    if rates is None or len(rates) == 0:
+                        continue
+                    bars = self._aggregate_rates_to_bars(rates, spec)[-2:]
+                    if not bars:
+                        continue
+                    if (
+                        live_price
+                        and live_price > 0
+                        and spec.unit in ("m", "h")
+                        and raw_tick_ms > 0
+                    ):
+                        tick_bucket_srv = bucket_server_seconds(raw_tick_ms // 1000, spec)
+                        tick_bucket_utc = self._server_ms_to_utc_ms(tick_bucket_srv * 1000)
+                        if tick_bucket_utc > bars[-1]["time"]:
+                            bars = [
+                                bars[-1],
+                                {
+                                    "time": tick_bucket_utc,
+                                    "open": live_price,
+                                    "high": live_price,
+                                    "low": live_price,
+                                    "close": live_price,
+                                    "volume": 1,
+                                },
+                            ]
+
                 if live_price and live_price > 0 and bars:
                     latest = bars[-1]
                     latest["close"] = live_price
@@ -1145,7 +1625,6 @@ class RawChartingMT5Bridge:
                         latest["high"] = live_price
                     if live_price < latest["low"]:
                         latest["low"] = live_price
-                raw_tick_ms = tick_ms if tick_ms > 0 else (int(tick.time) * 1000 if tick is not None else 0)
                 chart_updates[(symbol, tf)] = {
                     "symbol": symbol,
                     "resolved_symbol": actual_symbol,
@@ -1162,7 +1641,11 @@ class RawChartingMT5Bridge:
                 continue
 
         watchlist_items: list[dict[str, Any]] = []
+        watchlist_aborted = False
         for sym in watchlist_symbols:
+            if self._chart_requests_pending > 0:
+                watchlist_aborted = True
+                break
             try:
                 info = self._ensure_symbol_selected_sync(sym)
                 actual_symbol = info.name
@@ -1344,6 +1827,7 @@ class RawChartingMT5Bridge:
             "status": status,
             "chart_updates": chart_updates,
             "watchlist_items": watchlist_items,
+            "watchlist_partial": watchlist_aborted,
         }
 
     @staticmethod

@@ -16,7 +16,39 @@ const REPLAY_SUB_TIMEFRAME: Record<string, SubTimeframePlan | undefined> = {
   '4h': { subTf: '5m', subStepsPerBar: 1, subBarsPerParent: 48 },
   '1D': { subTf: '30m', subStepsPerBar: 1, subBarsPerParent: 48 },
   '1W': { subTf: '4h', subStepsPerBar: 1, subBarsPerParent: 42 },
+  '1M': { subTf: '1D', subStepsPerBar: 1, subBarsPerParent: 30 },
 };
+
+function resolveSubTimeframePlan(tf: string): SubTimeframePlan | undefined {
+  const exact = REPLAY_SUB_TIMEFRAME[tf];
+  if (exact) return exact;
+  const ms = timeframeToMs(tf);
+  if (!Number.isFinite(ms) || ms <= 60_000) return undefined;
+  const mins = Math.round(ms / 60_000);
+  if (mins <= 20) {
+    return {
+      subTf: '1m',
+      subStepsPerBar: Math.max(1, Math.min(12, Math.round(24 / mins))),
+      subBarsPerParent: Math.max(2, mins),
+    };
+  }
+  if (mins <= 90) {
+    return { subTf: '1m', subStepsPerBar: 1, subBarsPerParent: mins };
+  }
+  if (mins <= 180) {
+    return { subTf: '5m', subStepsPerBar: 1, subBarsPerParent: Math.max(12, Math.ceil(mins / 5)) };
+  }
+  if (mins < 1440) {
+    return { subTf: '15m', subStepsPerBar: 1, subBarsPerParent: Math.max(12, Math.ceil(mins / 15)) };
+  }
+  if (mins < 7 * 1440) {
+    return { subTf: '1h', subStepsPerBar: 1, subBarsPerParent: Math.max(24, Math.ceil(mins / 60)) };
+  }
+  if (mins < 28 * 1440) {
+    return { subTf: '4h', subStepsPerBar: 1, subBarsPerParent: Math.max(24, Math.ceil(mins / 240)) };
+  }
+  return { subTf: '1D', subStepsPerBar: 1, subBarsPerParent: Math.max(30, Math.ceil(mins / 1440)) };
+}
 
 const SYNTHETIC_BAR_STEPS = 24;
 const BATCH_PARENT_BARS = 30;
@@ -206,7 +238,7 @@ export function createRawChartingReplayTicks(chart: {
       return synthesizeBarTicks(bar, SYNTHETIC_BAR_STEPS, true);
     }
 
-    const plan = REPLAY_SUB_TIMEFRAME[tf];
+    const plan = resolveSubTimeframePlan(tf);
     if (!plan) {
       return synthesizeBarTicks(bar, SYNTHETIC_BAR_STEPS, true);
     }

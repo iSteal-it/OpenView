@@ -234,6 +234,8 @@ export interface Mt5TradeHistoryResponse {
 export interface Preferences {
   symbol: string;
   timeframe: string;
+  toolbar_timeframes?: string[];
+  custom_timeframes?: string[];
   watchlist_open?: boolean;
   volume_visible?: boolean;
   trade_history_visible?: boolean;
@@ -421,7 +423,9 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore parse failure
     }
-    throw new Error(detail);
+    const err = new Error(detail) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   return res.json() as Promise<T>;
 }
@@ -447,7 +451,9 @@ async function ndjsonFetch<T>(
     } catch {
       // ignore parse failure
     }
-    throw new Error(detail);
+    const err = new Error(detail) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -576,6 +582,8 @@ export const api = {
     payload: {
       symbol: string;
       timeframe: string;
+      toolbar_timeframes?: string[];
+      custom_timeframes?: string[];
       watchlist_open?: boolean;
       volume_visible?: boolean;
       trade_history_visible?: boolean;

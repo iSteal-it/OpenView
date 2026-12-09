@@ -10,6 +10,7 @@ import {
 } from '@luxalgo/vela';
 import { api, type BarsResponse, type Mt5Status, type WatchlistTick } from './api';
 import { expectedNy17OffsetMs, setActiveBrokerOffsetMs } from './replayBrokerSpecs';
+import { MT5_STANDARD_TIMEFRAMES } from './timeframePicker';
 
 type Unsubscribe = () => void;
 
@@ -157,7 +158,7 @@ export class RawChartingLiveBridge {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/ws/live?symbol=${encodeURIComponent(
       this.currentSymbol,
-    )}&tf=${encodeURIComponent(this.currentTf)}`;
+    )}&tf=${encodeURIComponent(this.currentTf)}&watchlist=${this.watchlistActive ? '1' : '0'}`;
 
     const ws = new WebSocket(url);
     this.ws = ws;
@@ -466,6 +467,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
 export interface RawChartingProviderOptions {
   onRangeError?: () => void;
   onColdSyncing?: (symbol: string) => void;
+  getSupportedTimeframes?: () => string[];
 }
 
 export function createRawChartingDataProvider(
@@ -521,12 +523,15 @@ export function createRawChartingDataProvider(
     seriesCache.clear();
   });
 
+  const resolveSupportedTimeframes = (): string[] =>
+    opts?.getSupportedTimeframes?.() ?? MT5_STANDARD_TIMEFRAMES.map((t) => t.id);
+
   return {
     info(): ProviderInfo {
       return {
         name: 'rawcharting',
         displayName: `${latestBrokerName} MT5`,
-        supportedTimeframes: ['1m', '5m', '15m', '30m', '1h', '4h', '1D', '1W'],
+        supportedTimeframes: resolveSupportedTimeframes(),
         capabilities: {
           enumerate: true,
           stream: true,
@@ -582,9 +587,9 @@ export function createRawChartingDataProvider(
         mintick,
         volume: true,
         timeframes: {
-          finest: '1m',
+          finest: '1s',
           default: '1h',
-          list: ['1m', '5m', '15m', '30m', '1h', '4h', '1D', '1W'],
+          list: resolveSupportedTimeframes(),
         },
       };
     },
@@ -706,8 +711,14 @@ export function createRawChartingDataProvider(
             }
           } catch (err: any) {
             if (signal.aborted) return [];
+            const status = typeof err?.status === 'number' ? err.status : 0;
             const msg = String(err?.message || '');
-            if (/not running|not logged in|does not exist|disconnected|unreachable/i.test(msg)) {
+            if (
+              (status >= 400 && status < 500) ||
+              /not running|not logged in|does not exist|disconnected|unreachable|unsupported timeframe|invalid_timeframe|invalid timeframe/i.test(
+                msg,
+              )
+            ) {
               throw err;
             }
             lastErr = err;

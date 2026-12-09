@@ -1,7 +1,7 @@
 {
   "name": "rawcharting-frontend",
   "private": true,
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Lightweight, minimalist TradingView alternative—100% free. Includes AI chart analysis, bar/candle replay, backtesting, and all pro charting tools.",
   "type": "module",
   "scripts": {

@@ -67,6 +67,17 @@ import {
   isValidIanaOrOffsetZone,
   type TimezonePickerHandle,
 } from './timezonePicker';
+import {
+  DEFAULT_TOOLBAR_TIMEFRAMES,
+  MT5_STANDARD_TIMEFRAMES,
+  createTimeframePicker,
+  isDurationSorted,
+  normalizeTimeframeId,
+  sanitizeCustomTimeframes,
+  sanitizeToolbarTimeframes,
+  sortTimeframesByDuration,
+  type TimeframePickerHandle,
+} from './timeframePicker';
 
 const LOCAL_CUSTOM_PREFS_KEY = 'rawcharting.chart.customization.v1';
 const LOCAL_RIGHT_PANEL_KEY = 'rawcharting.chart.rightPanel.v1';
@@ -78,6 +89,8 @@ interface LocalCustomPrefs {
   theme?: 'light' | 'dark';
   timezone?: string | null;
   custom_timezones?: string[];
+  toolbar_timeframes?: string[];
+  custom_timeframes?: string[];
   chart_config?: Record<string, any> | null;
   native_indicators?: NativeIndicatorPref[] | null;
 }
@@ -228,64 +241,56 @@ const el = {
 const MAX_BARS_TARGET = 1_000_000;
 
 function initialBarsForTimeframe(tf: string): number {
-  switch (tf) {
-    case '1m':
-    case '5m':
-    case '15m':
-      return 1500;
-    case '30m':
-      return 1200;
-    case '1h':
-      return 1000;
-    case '4h':
-      return 600;
-    case '1D':
-      return 400;
-    case '1W':
-      return 250;
-    default:
-      return 1200;
-  }
+  const ms = timeframeToMs(tf);
+  if (!Number.isFinite(ms) || ms <= 0) return 1200;
+  if (ms < 60_000) return 240;
+  if (ms <= 15 * 60_000) return 1500;
+  if (ms <= 30 * 60_000) return 1200;
+  if (ms <= 2 * 3_600_000) return 1000;
+  if (ms <= 12 * 3_600_000) return 600;
+  if (ms <= 3 * 86_400_000) return 400;
+  if (ms <= 14 * 86_400_000) return 250;
+  return 180;
 }
 
 function historyStepForTimeframe(tf: string): number {
-  switch (tf) {
-    case '1m':
-    case '5m':
-    case '15m':
-      return 1500;
-    case '30m':
-      return 1200;
-    case '1h':
-      return 1000;
-    case '4h':
-      return 600;
-    case '1D':
-      return 400;
-    case '1W':
-      return 150;
-    default:
-      return 1000;
-  }
+  const ms = timeframeToMs(tf);
+  if (!Number.isFinite(ms) || ms <= 0) return 1000;
+  if (ms < 60_000) return 300;
+  if (ms <= 15 * 60_000) return 1500;
+  if (ms <= 30 * 60_000) return 1200;
+  if (ms <= 2 * 3_600_000) return 1000;
+  if (ms <= 12 * 3_600_000) return 600;
+  if (ms <= 3 * 86_400_000) return 400;
+  if (ms <= 14 * 86_400_000) return 150;
+  return 120;
 }
 
 async function bootstrap() {
   initGlobalButtonFeedback();
-  const [prefs] = await Promise.all([
-    api.getPreferences().catch(
-      (): Preferences => ({
-        symbol: 'EURUSD',
-        timeframe: '1h',
-        watchlist_open: true,
-        volume_visible: true,
-      }),
-    ),
-    // Sync Vela's clock to MT5 UTC time so bar countdowns and live clock match MT5 across all timeframes.
-    clockCorrection.setServerTimeSource(fetchMt5ServerTime).catch(() => {}),
-  ]);
+  const prefs = await api.getPreferences().catch(
+    (): Preferences => ({
+      symbol: 'EURUSD',
+      timeframe: '1h',
+      watchlist_open: true,
+      volume_visible: true,
+    }),
+  );
+  // Sync Vela's clock to MT5 UTC time in the background so startup chart paint is never delayed.
+  void clockCorrection.setServerTimeSource(fetchMt5ServerTime).catch(() => {});
   const localCustom = readLocalCustomPrefs();
   let activeSymbol = stripProviderPrefix(prefs.symbol || 'EURUSD');
-  let activeTf = prefs.timeframe || '1h';
+  let activeTf = normalizeTimeframeId(prefs.timeframe) || '1h';
+  let customTimeframes: string[] = sanitizeCustomTimeframes(
+    Array.isArray(prefs.custom_timeframes)
+      ? prefs.custom_timeframes
+      : (localCustom.custom_timeframes ?? []),
+  );
+  let toolbarTimeframes: string[] = sanitizeToolbarTimeframes(
+    Array.isArray(prefs.toolbar_timeframes) && prefs.toolbar_timeframes.length > 0
+      ? prefs.toolbar_timeframes
+      : (localCustom.toolbar_timeframes ?? DEFAULT_TOOLBAR_TIMEFRAMES),
+  );
   let watchlistOpen = prefs.watchlist_open ?? true;
   let volumeVisible = prefs.volume_visible ?? true;
   let tradeHistoryEnabled = (() => {
@@ -427,6 +432,14 @@ async function bootstrap() {
     onColdSyncing: (sym) => {
       showChartSyncStatus(sym, `Downloading ${sym} candles from MT5…`);
     },
+    getSupportedTimeframes: () => {
+      const merged = [
+        ...MT5_STANDARD_TIMEFRAMES.map((t) => t.id),
+        ...customTimeframes,
+        ...toolbarTimeframes,
+      ];
+      return sortTimeframesByDuration(Array.from(new Set(merged)));
+    },
   });
 
   registerReplayTradeOverlayLayer(REPLAY_TRADES_LAYER_ID);
@@ -487,6 +500,7 @@ async function bootstrap() {
   let latestTerminalsState: Mt5TerminalsResponse | null = null;
   let terminalSwitchBusy = false;
   let ohlcStatusline: OhlcStatuslineHandle | null = null;
+  let tfPicker: TimeframePickerHandle | null = null;
   let tzPicker: TimezonePickerHandle | null = null;
   let newsPanel: NewsPanelHandle | null = null;
   let aiHandle: AIAssistantHandle | null = null;
@@ -643,6 +657,7 @@ async function bootstrap() {
 
   function openTerminalMenu(): void {
     closeChartStyleMenu();
+    tfPicker?.closeAll();
     tzPicker?.close();
     const rect = el.statusPill.getBoundingClientRect();
     el.terminalMenu.classList.remove('hidden');
@@ -874,6 +889,7 @@ async function bootstrap() {
 
   function updateMarketUI() {
     el.activeSymbolLabel.textContent = activeSymbol;
+    tfPicker?.refresh();
     for (const btn of el.tfGroup.querySelectorAll<HTMLButtonElement>('.tf-btn')) {
       btn.classList.toggle('active', btn.dataset.tf === activeTf);
     }
@@ -1064,6 +1080,8 @@ async function bootstrap() {
       theme: activeTheme,
       timezone: activeTimezoneChoice,
       custom_timezones: customTimezones,
+      toolbar_timeframes: toolbarTimeframes,
+      custom_timeframes: customTimeframes,
       chart_config: chartConfig,
       native_indicators: nativeIndicators,
     });
@@ -1071,6 +1089,8 @@ async function bootstrap() {
       {
         symbol: activeSymbol,
         timeframe: activeTf,
+        toolbar_timeframes: toolbarTimeframes,
+        custom_timeframes: customTimeframes,
         watchlist_open: watchlistOpen,
         volume_visible: volumeVisible,
         trade_history_visible: tradeHistoryEnabled,
@@ -1141,6 +1161,7 @@ async function bootstrap() {
 
   function openChartStyleMenu() {
     closeTerminalMenu();
+    tfPicker?.closeAll();
     tzPicker?.close();
     const rect = el.chartStyleBtn.getBoundingClientRect();
     syncChartStyleUI();
@@ -1203,6 +1224,7 @@ async function bootstrap() {
 
   el.chartSettingsBtn.addEventListener('click', () => {
     closeChartStyleMenu();
+    tfPicker?.closeAll();
     tzPicker?.close();
     closeSymbolModal();
     closeIndicatorsModal();
@@ -1320,10 +1342,17 @@ async function bootstrap() {
   contextMenu.onChart(chart);
   syncChartStyleUI();
 
+  chart.on('data:unavailable', ({ symbol, timeframe }) => {
+    switchingMarket = false;
+    hideChartSyncStatus();
+    showAppToast(`Unable to load ${stripProviderPrefix(symbol)} (${timeframe}) from MT5`, 'warn');
+  });
+
   async function switchMarket(nextSymbol: string, nextTf: string) {
     const cleanSym = stripProviderPrefix(nextSymbol);
+    const cleanTf = normalizeTimeframeId(nextTf) ?? nextTf;
     const symbolChanged = cleanSym !== activeSymbol;
-    const tfChanged = nextTf !== activeTf;
+    const tfChanged = cleanTf !== activeTf;
     if (!symbolChanged && !tfChanged) return;
 
     const mySeq = ++switchSeq;
@@ -1333,7 +1362,7 @@ async function bootstrap() {
     }
 
     activeSymbol = cleanSym;
-    activeTf = nextTf;
+    activeTf = cleanTf;
     const nextBars = initialBarsForTimeframe(activeTf);
     resetHistoryPaginationState(nextBars);
     switchingMarket = true;
@@ -1349,6 +1378,10 @@ async function bootstrap() {
         timeframe: activeTf,
         bars: nextBars,
       });
+    } catch (err: any) {
+      if (mySeq === switchSeq) {
+        showAppToast(err?.message || `Failed to load ${activeSymbol} (${activeTf})`, 'warn');
+      }
     } finally {
       if (mySeq === switchSeq) {
         switchingMarket = false;
@@ -1357,6 +1390,49 @@ async function bootstrap() {
       }
     }
   }
+
+  tfPicker = createTimeframePicker({
+    groupEl: el.tfGroup,
+    getActiveTimeframe: () => activeTf,
+    getToolbarTimeframes: () => toolbarTimeframes,
+    getCustomTimeframes: () => customTimeframes,
+    onSelectTimeframe: (tf) => {
+      void switchMarket(activeSymbol, tf);
+    },
+    onChangeToolbarTimeframes: (nextToolbar) => {
+      toolbarTimeframes = sanitizeToolbarTimeframes(nextToolbar);
+      tfPicker?.refresh();
+      scheduleConfigPersist();
+    },
+    onAddCustomTimeframe: (tf, pinToToolbar) => {
+      const norm = normalizeTimeframeId(tf) ?? tf;
+      if (!MT5_STANDARD_TIMEFRAMES.some((t) => t.id === norm) && !customTimeframes.includes(norm)) {
+        customTimeframes = sortTimeframesByDuration([...customTimeframes, norm]).slice(0, 32);
+      }
+      if (pinToToolbar && !toolbarTimeframes.includes(norm)) {
+        const nextList = [...toolbarTimeframes, norm];
+        toolbarTimeframes = sanitizeToolbarTimeframes(
+          isDurationSorted(toolbarTimeframes) ? sortTimeframesByDuration(nextList) : nextList,
+        );
+      }
+      tfPicker?.refresh();
+      scheduleConfigPersist();
+    },
+    onRemoveCustomTimeframe: (tf) => {
+      customTimeframes = customTimeframes.filter((x) => x !== tf);
+      if (toolbarTimeframes.includes(tf) && toolbarTimeframes.length > 1) {
+        toolbarTimeframes = toolbarTimeframes.filter((x) => x !== tf);
+      }
+      tfPicker?.refresh();
+      scheduleConfigPersist();
+    },
+    onApplyCustomize: (nextToolbar, nextCustom) => {
+      toolbarTimeframes = sanitizeToolbarTimeframes(nextToolbar);
+      customTimeframes = sortTimeframesByDuration(sanitizeCustomTimeframes(nextCustom));
+      tfPicker?.refresh();
+      scheduleConfigPersist();
+    },
+  });
 
   updateMarketUI();
 
@@ -2844,6 +2920,7 @@ async function bootstrap() {
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeChartStyleMenu();
+      tfPicker?.closeAll();
       tzPicker?.close();
       watchlistPanel?.closePopovers();
       closeSymbolModal();
@@ -2911,7 +2988,22 @@ async function bootstrap() {
     }
   }
 
+  syncBackgroundSubscriptions();
   liveBridge.connect();
+  // Start loading 48h news for the active symbol concurrently with chart bars & indicator compilation.
+  newsPanel = initNewsPanel({
+    getActiveSymbol: () => activeSymbol,
+    onPanelToggle: () => {
+      requestAnimationFrame(() => chart.resize());
+    },
+    onRequestClose: () => setRightPanel(null, true),
+    onAskGemini: (payload) => {
+      aiHandle?.openAndPrompt({ ...payload, autoSend: true });
+    },
+  });
+  if (activeRightPanel === 'news') {
+    newsPanel.setOpen(true, false);
+  }
   await chart.ready();
   await loadDrawingsForSymbol(activeSymbol);
 
@@ -2951,16 +3043,7 @@ async function bootstrap() {
     // ignore initial indicator load errors
   }
 
-  newsPanel = initNewsPanel({
-    getActiveSymbol: () => activeSymbol,
-    onPanelToggle: () => {
-      requestAnimationFrame(() => chart.resize());
-    },
-    onRequestClose: () => setRightPanel(null, true),
-    onAskGemini: (payload) => {
-      aiHandle?.openAndPrompt({ ...payload, autoSend: true });
-    },
-  });
+  // News panel is already initialized concurrently above; nothing extra needed post-indicators.
 
   aiHandle = initAIAssistant({
     chart,
@@ -3069,8 +3152,8 @@ async function bootstrap() {
     getLatestBar: () => liveBridge.getLatestBar(activeSymbol, activeTf),
     getNewsContext: () =>
       newsPanel?.getContextSummary() ?? {
-        active_sources: ['Economies.com', 'FXStreet'],
-        hours: 24,
+        active_sources: ['Economies.com', 'FXStreet', 'ActionForex', 'MarketPulse (OANDA)', 'FX Empire'],
+        hours: 48,
         pair_only: true,
         category: 'all',
         item_count: 0,
@@ -3096,6 +3179,7 @@ async function bootstrap() {
   window.addEventListener('beforeunload', () => {
     flushAllSessionState(true);
     unregisterTimeAxisAction();
+    tfPicker?.destroy();
     tzPicker?.destroy();
     ohlcStatusline?.destroy();
     contextMenu.destroy();

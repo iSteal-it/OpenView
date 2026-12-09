@@ -47,11 +47,23 @@ class LiveHub:
         self._lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
 
-    async def register(self, ws: WebSocket, symbol: str, tf: str) -> int:
+    async def register(
+        self,
+        ws: WebSocket,
+        symbol: str,
+        tf: str,
+        *,
+        watchlist_active: bool = True,
+    ) -> int:
         await ws.accept()
         async with self._lock:
             cid = id(ws)
-            self._clients[cid] = ClientSubscription(websocket=ws, symbol=symbol, tf=tf)
+            self._clients[cid] = ClientSubscription(
+                websocket=ws,
+                symbol=symbol,
+                tf=tf,
+                watchlist_active=watchlist_active,
+            )
             if self._task is None or self._task.done():
                 self._task = asyncio.create_task(self._poll_loop())
             return cid
@@ -120,7 +132,7 @@ class LiveHub:
 
                 # Yield the single MT5 thread while active chart bar/symbol requests are running.
                 if bridge.has_pending_chart_requests():
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.05)
                     continue
 
                 # Active-symbols-only rule: only non-replay open chart(s) + watchlist when subscribed.
@@ -141,6 +153,7 @@ class LiveHub:
                     status_payload = snapshot["status"]
                     chart_updates = snapshot["chart_updates"]
                     watchlist_items = snapshot["watchlist_items"]
+                    watchlist_partial = bool(snapshot.get("watchlist_partial"))
                 except RawChartingMT5Error as exc:
                     status_payload = {
                         "connected": False,
@@ -188,7 +201,7 @@ class LiveHub:
                                     "type": "bar_update",
                                     **chart_msg,
                                 })
-                        if sub.watchlist_active:
+                        if sub.watchlist_active and not watchlist_partial:
                             await sub.websocket.send_json({
                                 "type": "watchlist_update",
                                 "items": watchlist_items,
@@ -218,9 +231,18 @@ hub = LiveHub()
 async def lifespan(_app: FastAPI):
     ensure_data_dirs()
     await updater.start_launch_check()
-    yield
-    await hub.stop_all()
-    await bridge.run(bridge.shutdown_sync)
+    news_prewarm_task = asyncio.create_task(news_service.prewarm_feeds())
+    try:
+        yield
+    finally:
+        if not news_prewarm_task.done():
+            news_prewarm_task.cancel()
+            try:
+                await news_prewarm_task
+            except asyncio.CancelledError:
+                pass
+        await hub.stop_all()
+        await bridge.run(bridge.shutdown_sync)
 
 
 app = FastAPI(title="RawCharting Local Bridge", lifespan=lifespan)
@@ -248,6 +270,8 @@ class SymbolSelectRequest(BaseModel):
 class PreferencesRequest(BaseModel):
     symbol: str
     timeframe: str
+    toolbar_timeframes: list[str] | None = None
+    custom_timeframes: list[str] | None = None
     watchlist_open: bool | None = None
     volume_visible: bool | None = None
     trade_history_visible: bool | None = None
@@ -494,6 +518,8 @@ async def save_preferences(req: PreferencesRequest):
         custom_timezones=req.custom_timezones,
         chart_config=req.chart_config,
         native_indicators=req.native_indicators,
+        toolbar_timeframes=req.toolbar_timeframes,
+        custom_timeframes=req.custom_timeframes,
     )
 
 
@@ -718,7 +744,7 @@ async def ai_reset(req: AIResetRequest):
 @app.get("/api/news")
 async def get_news(
     symbol: str = Query(default="EURUSD"),
-    hours: int = Query(default=24, ge=1, le=720),
+    hours: int = Query(default=48, ge=1, le=720),
     category: str = Query(default="all"),
     pair_only: bool = Query(default=True),
     q: str = Query(default=""),
@@ -726,6 +752,14 @@ async def get_news(
     refresh: bool = Query(default=False),
 ):
     try:
+        symbol_meta = (
+            await bridge.get_symbol_meta_for_news(
+                symbol,
+                allow_ipc=news_service.needs_broker_metadata(symbol),
+            )
+            if (pair_only and symbol)
+            else None
+        )
         return await news_service.get_news_feed(
             symbol=symbol,
             hours=hours,
@@ -734,6 +768,7 @@ async def get_news(
             query=q,
             limit=limit,
             force_refresh=refresh,
+            symbol_meta=symbol_meta,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to fetch news: {exc}")
@@ -824,8 +859,9 @@ async def ws_live(
     websocket: WebSocket,
     symbol: str = Query(default="EURUSD"),
     tf: str = Query(default="1h"),
+    watchlist: bool = Query(default=True),
 ):
-    cid = await hub.register(websocket, symbol, tf)
+    cid = await hub.register(websocket, symbol, tf, watchlist_active=watchlist)
     try:
         while True:
             raw = await websocket.receive_text()

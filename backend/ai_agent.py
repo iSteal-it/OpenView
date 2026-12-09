@@ -241,8 +241,11 @@ FUNCTION_DECLARATIONS: list[types.FunctionDeclaration] = [
     types.FunctionDeclaration(
         name="switch_market",
         description=(
-            "Switch the open chart to another MT5 broker symbol and/or timeframe "
-            "(1m, 5m, 15m, 30m, 1h, 4h, 1D, 1W). Use whenever the user asks to open a symbol or change timeframe."
+            "Switch the open chart to another MT5 broker symbol and/or timeframe. "
+            "Supports all 21 MT5 timeframes (1m, 2m, 3m, 4m, 5m, 6m, 10m, 12m, 15m, 20m, 30m, "
+            "1h, 2h, 3h, 4h, 6h, 8h, 12h, 1D, 1W, 1M) as well as MT5 notation (M2, H6, MN1) "
+            "and custom timeframes (e.g. 15s, 45m, 90m, 5h, 2D, 3M). Use whenever the user asks "
+            "to open a symbol or change timeframe."
         ),
         parameters_json_schema={
             "type": "object",
@@ -253,8 +256,11 @@ FUNCTION_DECLARATIONS: list[types.FunctionDeclaration] = [
                 },
                 "timeframe": {
                     "type": "string",
-                    "enum": ["1m", "5m", "15m", "30m", "1h", "4h", "1D", "1W"],
-                    "description": "Target timeframe. Omit to keep current timeframe.",
+                    "description": (
+                        "Target timeframe: any MT5 timeframe (1m, 2m, 3m, 4m, 5m, 6m, 10m, 12m, 15m, 20m, 30m, "
+                        "1h, 2h, 3h, 4h, 6h, 8h, 12h, 1D, 1W, 1M) or custom timeframe (e.g. 10s, 45m, 2D, 3M). "
+                        "Omit to keep current timeframe."
+                    ),
                 },
             },
         },
@@ -355,8 +361,11 @@ FUNCTION_DECLARATIONS: list[types.FunctionDeclaration] = [
                 },
                 "timeframe": {
                     "type": "string",
-                    "enum": ["1m", "5m", "15m", "30m", "1h", "4h", "1D", "1W"],
-                    "description": "Timeframe to fetch (defaults to active chart timeframe if omitted).",
+                    "description": (
+                        "Timeframe to fetch: any MT5 timeframe (1m, 2m, 3m, 4m, 5m, 6m, 10m, 12m, 15m, 20m, 30m, "
+                        "1h, 2h, 3h, 4h, 6h, 8h, 12h, 1D, 1W, 1M) or custom timeframe (e.g. 10s, 45m, 2D, 3M). "
+                        "Defaults to active chart timeframe if omitted."
+                    ),
                 },
                 "count": {
                     "type": "integer",
@@ -389,8 +398,10 @@ FUNCTION_DECLARATIONS: list[types.FunctionDeclaration] = [
             "properties": {
                 "timeframe": {
                     "type": "string",
-                    "enum": ["1m", "5m", "15m", "30m", "1h", "4h", "1D", "1W"],
-                    "description": "Target timeframe to inspect.",
+                    "description": (
+                        "Target timeframe to inspect: any MT5 timeframe (1m..30m, 1h..12h, 1D, 1W, 1M) "
+                        "or custom timeframe (e.g. 10s, 45m, 2D, 3M)."
+                    ),
                 },
                 "symbol": {
                     "type": "string",
@@ -1231,11 +1242,19 @@ class GeminiChartAgent:
                     if "pair_only" in args
                     else (False if (query and raw_sym is None) else bool(news_cfg.get("pair_only", True)))
                 )
-                hours = int(args.get("hours") or news_cfg.get("default_hours") or 24)
+                hours = int(args.get("hours") or news_cfg.get("default_hours") or 48)
                 hours = max(1, min(hours, 720))
                 limit = int(args.get("limit") or 12)
                 limit = max(1, min(limit, 30))
 
+                symbol_meta = (
+                    await self._bridge.get_symbol_meta_for_news(
+                        symbol,
+                        allow_ipc=news_service.needs_broker_metadata(symbol),
+                    )
+                    if (pair_only and symbol)
+                    else None
+                )
                 feed = await news_service.get_news_feed(
                     symbol=symbol,
                     hours=hours,
@@ -1243,6 +1262,7 @@ class GeminiChartAgent:
                     pair_only=pair_only,
                     query=query,
                     limit=limit,
+                    symbol_meta=symbol_meta,
                 )
                 compact_items = [
                     {
