@@ -246,7 +246,13 @@ export class ReplayAccountSimulator {
     };
   }
 
-  private persist(): void {
+  private lastPersistMs = 0;
+
+  private persist(force = true): void {
+    const now = Date.now();
+    if (!force && now - this.lastPersistMs < 3000) {
+      return;
+    }
     try {
       const payload: PersistedReplaySimState = {
         config: this.config,
@@ -256,6 +262,7 @@ export class ReplayAccountSimulator {
         closedTrades: this.closedTrades.slice(0, 250),
       };
       localStorage.setItem(this.storageKey, JSON.stringify(payload));
+      this.lastPersistMs = now;
     } catch {
       // ignore storage quota failures
     }
@@ -266,8 +273,8 @@ export class ReplayAccountSimulator {
     return () => this.listeners.delete(cb);
   }
 
-  private notify(ev?: ReplaySimEvent): void {
-    this.persist();
+  private notify(ev?: ReplaySimEvent, forcePersist = true): void {
+    this.persist(forcePersist);
     const snap = this.getSnapshot();
     for (const cb of this.listeners) cb(snap, ev);
   }
@@ -890,7 +897,7 @@ export class ReplayAccountSimulator {
       else break;
     }
 
-    this.notify();
+    this.notify(undefined, closedNow.length > 0);
     return closedNow;
   }
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -30,6 +31,11 @@ from timeframes import (
 
 _lock = threading.RLock()
 _watchlist_state_cache: dict[str, Any] | None = None
+_watchlist_cache_path: Path | None = None
+_preferences_cache: tuple[Path, dict[str, Any]] | None = None
+_ai_settings_cache: tuple[Path, dict[str, Any]] | None = None
+_news_settings_cache: tuple[Path, dict[str, Any]] | None = None
+_terminal_settings_cache: tuple[Path, dict[str, Any]] | None = None
 WATCHLIST_FLAG_COLORS = frozenset({"red", "orange", "yellow", "green", "cyan", "blue", "purple"})
 DEFAULT_WATCHLIST_SYMBOLS = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
 
@@ -106,8 +112,39 @@ def _sanitize_custom_timezones(raw: Any) -> list[str]:
     return result
 
 
-def get_preferences() -> dict[str, Any]:
+def _normalize_preferences(data: Any) -> dict[str, Any]:
+    raw = data if isinstance(data, dict) else {}
+    chart_config = raw.get("chart_config")
+    return {
+        "symbol": str(raw.get("symbol") or "EURUSD"),
+        "timeframe": normalize_timeframe(str(raw.get("timeframe") or "1h")) or "1h",
+        "toolbar_timeframes": sanitize_timeframe_list(
+            raw.get("toolbar_timeframes"),
+            fallback=DEFAULT_TOOLBAR_TIMEFRAMES,
+            max_items=32,
+        ),
+        "custom_timeframes": sanitize_timeframe_list(
+            raw.get("custom_timeframes"),
+            fallback=[],
+            max_items=32,
+            custom_only=True,
+        ),
+        "watchlist_open": bool(raw.get("watchlist_open", True)),
+        "volume_visible": bool(raw.get("volume_visible", True)),
+        "trade_history_visible": bool(raw.get("trade_history_visible", False)),
+        "theme": _normalize_theme(raw.get("theme")),
+        "timezone": _sanitize_timezone(raw.get("timezone")),
+        "custom_timezones": _sanitize_custom_timezones(raw.get("custom_timezones")),
+        "chart_config": copy.deepcopy(chart_config) if isinstance(chart_config, dict) else None,
+        "native_indicators": _sanitize_native_indicators(raw.get("native_indicators")),
+    }
+
+
+def _get_preferences_cached() -> dict[str, Any]:
+    global _preferences_cache
     with _lock:
+        if _preferences_cache is not None and _preferences_cache[0] == PREFERENCES_FILE:
+            return _preferences_cache[1]
         data = _read_json(
             PREFERENCES_FILE,
             {
@@ -125,30 +162,14 @@ def get_preferences() -> dict[str, Any]:
                 "native_indicators": None,
             },
         )
-        chart_config = data.get("chart_config")
-        return {
-            "symbol": str(data.get("symbol") or "EURUSD"),
-            "timeframe": normalize_timeframe(str(data.get("timeframe") or "1h")) or "1h",
-            "toolbar_timeframes": sanitize_timeframe_list(
-                data.get("toolbar_timeframes"),
-                fallback=DEFAULT_TOOLBAR_TIMEFRAMES,
-                max_items=32,
-            ),
-            "custom_timeframes": sanitize_timeframe_list(
-                data.get("custom_timeframes"),
-                fallback=[],
-                max_items=32,
-                custom_only=True,
-            ),
-            "watchlist_open": bool(data.get("watchlist_open", True)),
-            "volume_visible": bool(data.get("volume_visible", True)),
-            "trade_history_visible": bool(data.get("trade_history_visible", False)),
-            "theme": _normalize_theme(data.get("theme")),
-            "timezone": _sanitize_timezone(data.get("timezone")),
-            "custom_timezones": _sanitize_custom_timezones(data.get("custom_timezones")),
-            "chart_config": chart_config if isinstance(chart_config, dict) else None,
-            "native_indicators": _sanitize_native_indicators(data.get("native_indicators")),
-        }
+        normalized = _normalize_preferences(data)
+        _preferences_cache = (PREFERENCES_FILE, normalized)
+        return normalized
+
+
+def get_preferences() -> dict[str, Any]:
+    with _lock:
+        return copy.deepcopy(_get_preferences_cached())
 
 
 def save_preferences(
@@ -165,21 +186,22 @@ def save_preferences(
     toolbar_timeframes: list[str] | None = None,
     custom_timeframes: list[str] | None = None,
 ) -> dict[str, Any]:
+    global _preferences_cache
     with _lock:
-        current = get_preferences()
+        current = _get_preferences_cached()
         sanitized_native = (
-            current["native_indicators"]
+            copy.deepcopy(current["native_indicators"])
             if native_indicators is None
             else _sanitize_native_indicators(native_indicators)
         )
         sanitized_tz = current["timezone"] if timezone is None else _sanitize_timezone(timezone)
         sanitized_custom_tzs = (
-            current["custom_timezones"]
+            list(current["custom_timezones"])
             if custom_timezones is None
             else _sanitize_custom_timezones(custom_timezones)
         )
         sanitized_toolbar_tfs = (
-            current["toolbar_timeframes"]
+            list(current["toolbar_timeframes"])
             if toolbar_timeframes is None
             else sanitize_timeframe_list(
                 toolbar_timeframes,
@@ -188,7 +210,7 @@ def save_preferences(
             )
         )
         sanitized_custom_tfs = (
-            current["custom_timeframes"]
+            list(current["custom_timeframes"])
             if custom_timeframes is None
             else sanitize_timeframe_list(
                 custom_timeframes,
@@ -212,11 +234,12 @@ def save_preferences(
             "theme": current["theme"] if theme is None else _normalize_theme(theme),
             "timezone": sanitized_tz,
             "custom_timezones": sanitized_custom_tzs,
-            "chart_config": current["chart_config"] if chart_config is None else chart_config,
+            "chart_config": copy.deepcopy(current["chart_config"] if chart_config is None else chart_config),
             "native_indicators": sanitized_native,
         }
+        _preferences_cache = (PREFERENCES_FILE, payload)
         _write_json(PREFERENCES_FILE, payload)
-        return payload
+        return copy.deepcopy(payload)
 
 
 def _sanitize_watchlist_flag(raw: Any) -> str | None:
@@ -301,7 +324,7 @@ def _extract_watchlist_symbols(items: list[dict[str, Any]]) -> list[str]:
 
 
 def _clone_watchlist_state(state: dict[str, Any]) -> dict[str, Any]:
-    return json.loads(json.dumps(state))
+    return copy.deepcopy(state)
 
 
 def _normalize_watchlist_state(raw: Any) -> dict[str, Any]:
@@ -350,13 +373,19 @@ def _normalize_watchlist_state(raw: Any) -> dict[str, Any]:
     }
 
 
-def get_watchlist_state() -> dict[str, Any]:
-    global _watchlist_state_cache
+def _get_watchlist_state_cached() -> dict[str, Any]:
+    global _watchlist_state_cache, _watchlist_cache_path
     with _lock:
-        if _watchlist_state_cache is None:
+        if _watchlist_state_cache is None or _watchlist_cache_path != WATCHLIST_FILE:
             raw = _read_json(WATCHLIST_FILE, {"symbols": list(DEFAULT_WATCHLIST_SYMBOLS)})
             _watchlist_state_cache = _normalize_watchlist_state(raw)
-        return _clone_watchlist_state(_watchlist_state_cache)
+            _watchlist_cache_path = WATCHLIST_FILE
+        return _watchlist_state_cache
+
+
+def get_watchlist_state() -> dict[str, Any]:
+    with _lock:
+        return _clone_watchlist_state(_get_watchlist_state_cached())
 
 
 def save_watchlist_state(
@@ -366,7 +395,7 @@ def save_watchlist_state(
     flag_names: dict[str, str] | None = None,
     symbols: list[str] | None = None,
 ) -> dict[str, Any]:
-    global _watchlist_state_cache
+    global _watchlist_state_cache, _watchlist_cache_path
     with _lock:
         current = get_watchlist_state()
         next_lists = current["lists"] if lists is None else lists
@@ -434,12 +463,14 @@ def save_watchlist_state(
             "flag_names": next_flag_names,
         })
         _watchlist_state_cache = normalized
+        _watchlist_cache_path = WATCHLIST_FILE
         _write_json(WATCHLIST_FILE, normalized)
         return _clone_watchlist_state(normalized)
 
 
 def get_watchlist() -> list[str]:
-    return get_watchlist_state()["symbols"]
+    with _lock:
+        return list(_get_watchlist_state_cached()["symbols"])
 
 
 def save_watchlist(symbols: list[str]) -> list[str]:
@@ -584,8 +615,11 @@ def _mask_api_key(key: str) -> str:
     return f"...{clean[-4:]}"
 
 
-def get_ai_settings(include_secret: bool = False) -> dict[str, Any]:
+def _get_persisted_ai_settings() -> dict[str, Any]:
+    global _ai_settings_cache
     with _lock:
+        if _ai_settings_cache is not None and _ai_settings_cache[0] == AI_SETTINGS_FILE:
+            return _ai_settings_cache[1]
         data = _read_json(
             AI_SETTINGS_FILE,
             {
@@ -596,14 +630,32 @@ def get_ai_settings(include_secret: bool = False) -> dict[str, Any]:
                 "panel_open": False,
             },
         )
-        raw_key = str(data.get("api_key") or os.environ.get("GEMINI_API_KEY") or "").strip()
+        level = str(data.get("thinking_level") or "XHIGH").strip().upper()
+        if level not in {"LOW", "MEDIUM", "HIGH", "XHIGH"}:
+            level = "XHIGH"
+        normalized = {
+            "api_key": str(data.get("api_key") or "").strip(),
+            "model": str(data.get("model") or "gemini-4-hydrogen"),
+            "thinking_level": level,
+            "active_skill_ids": [str(x).strip() for x in data.get("active_skill_ids", []) if str(x).strip()],
+            "panel_open": bool(data.get("panel_open", False)),
+        }
+        _ai_settings_cache = (AI_SETTINGS_FILE, normalized)
+        return normalized
+
+
+def get_ai_settings(include_secret: bool = False) -> dict[str, Any]:
+    with _lock:
+        persisted = _get_persisted_ai_settings()
+        # Env fallback is resolved at read time without leaking into persisted JSON.
+        raw_key = persisted["api_key"] or str(os.environ.get("GEMINI_API_KEY") or "").strip()
         result: dict[str, Any] = {
             "has_api_key": bool(raw_key),
             "api_key_masked": _mask_api_key(raw_key),
-            "model": str(data.get("model") or "gemini-4-hydrogen"),
-            "thinking_level": str(data.get("thinking_level") or "XHIGH").upper(),
-            "active_skill_ids": [str(x) for x in data.get("active_skill_ids", []) if str(x).strip()],
-            "panel_open": bool(data.get("panel_open", False)),
+            "model": persisted["model"],
+            "thinking_level": persisted["thinking_level"],
+            "active_skill_ids": list(persisted["active_skill_ids"]),
+            "panel_open": persisted["panel_open"],
         }
         if include_secret:
             result["api_key"] = raw_key
@@ -618,9 +670,10 @@ def save_ai_settings(
     active_skill_ids: list[str] | None = None,
     panel_open: bool | None = None,
 ) -> dict[str, Any]:
+    global _ai_settings_cache
     with _lock:
-        current = get_ai_settings(include_secret=True)
-        next_key = current.get("api_key", "")
+        current = _get_persisted_ai_settings()
+        next_key = current["api_key"]
         if clear_api_key:
             next_key = ""
         elif api_key is not None:
@@ -641,11 +694,13 @@ def save_ai_settings(
             "active_skill_ids": (
                 [str(x).strip() for x in active_skill_ids if str(x).strip()]
                 if active_skill_ids is not None
-                else current["active_skill_ids"]
+                else list(current["active_skill_ids"])
             ),
             "panel_open": current["panel_open"] if panel_open is None else bool(panel_open),
         }
-        _write_json(AI_SETTINGS_FILE, payload)
+        if payload != current or not AI_SETTINGS_FILE.exists():
+            _write_json(AI_SETTINGS_FILE, payload)
+        _ai_settings_cache = (AI_SETTINGS_FILE, payload)
         return get_ai_settings(include_secret=False)
 
 
@@ -714,7 +769,7 @@ def save_skill(
         _write_skills_index(items)
 
         # Keep active_skill_ids in ai_settings synced when creating/toggling
-        settings = get_ai_settings(include_secret=True)
+        settings = _get_persisted_ai_settings()
         active = set(settings.get("active_skill_ids", []))
         if meta["enabled"]:
             active.add(sid)
@@ -741,7 +796,7 @@ def delete_skill(skill_id: str) -> bool:
         if md_path.exists():
             md_path.unlink()
             deleted = True
-        settings = get_ai_settings(include_secret=True)
+        settings = _get_persisted_ai_settings()
         active = [x for x in settings.get("active_skill_ids", []) if x != sid]
         save_ai_settings(active_skill_ids=active)
         return deleted
@@ -830,8 +885,30 @@ def _sanitize_custom_sources(raw: Any) -> list[dict[str, Any]]:
     return result
 
 
-def get_news_settings() -> dict[str, Any]:
+def _format_news_settings(cached: dict[str, Any]) -> dict[str, Any]:
+    builtin_map = cached["builtin_enabled"]
+    builtins = [
+        {
+            **b,
+            "enabled": bool(builtin_map.get(b["id"], b["enabled"])),
+        }
+        for b in DEFAULT_NEWS_BUILTINS
+    ]
+    return {
+        "builtins": builtins,
+        "custom_sources": copy.deepcopy(cached["custom_sources"]),
+        "panel_open": cached["panel_open"],
+        "default_hours": cached["default_hours"],
+        "pair_only": cached["pair_only"],
+        "category": cached["category"],
+    }
+
+
+def _get_news_settings_cached() -> dict[str, Any]:
+    global _news_settings_cache
     with _lock:
+        if _news_settings_cache is not None and _news_settings_cache[0] == NEWS_SETTINGS_FILE:
+            return _news_settings_cache[1]
         data = _read_json(
             NEWS_SETTINGS_FILE,
             {
@@ -844,23 +921,26 @@ def get_news_settings() -> dict[str, Any]:
             },
         )
         raw_builtin = data.get("builtin_enabled")
-        builtin_map = raw_builtin if isinstance(raw_builtin, dict) else {}
-        builtins = [
-            {
-                **b,
-                "enabled": bool(builtin_map.get(b["id"], b["enabled"])),
-            }
+        raw_map = raw_builtin if isinstance(raw_builtin, dict) else {}
+        builtin_enabled = {
+            b["id"]: bool(raw_map.get(b["id"], b["enabled"]))
             for b in DEFAULT_NEWS_BUILTINS
-        ]
-        custom = _sanitize_custom_sources(data.get("custom_sources"))
-        return {
-            "builtins": builtins,
-            "custom_sources": custom,
+        }
+        normalized = {
+            "builtin_enabled": builtin_enabled,
+            "custom_sources": _sanitize_custom_sources(data.get("custom_sources")),
             "panel_open": bool(data.get("panel_open", True)),
             "default_hours": _normalize_news_hours(data.get("default_hours", DEFAULT_NEWS_HOURS)),
             "pair_only": bool(data.get("pair_only", True)),
             "category": _normalize_news_category(data.get("category", "all")),
         }
+        _news_settings_cache = (NEWS_SETTINGS_FILE, normalized)
+        return normalized
+
+
+def get_news_settings() -> dict[str, Any]:
+    with _lock:
+        return _format_news_settings(_get_news_settings_cached())
 
 
 def save_news_settings(
@@ -872,9 +952,10 @@ def save_news_settings(
     pair_only: bool | None = None,
     category: str | None = None,
 ) -> dict[str, Any]:
+    global _news_settings_cache
     with _lock:
-        current = get_news_settings()
-        cur_builtin = {b["id"]: bool(b["enabled"]) for b in current["builtins"]}
+        current = _get_news_settings_cached()
+        cur_builtin = dict(current["builtin_enabled"])
         if isinstance(builtin_enabled, dict):
             for b in DEFAULT_NEWS_BUILTINS:
                 bid = b["id"]
@@ -884,7 +965,7 @@ def save_news_settings(
         next_custom = (
             _sanitize_custom_sources(custom_sources)
             if custom_sources is not None
-            else current["custom_sources"]
+            else copy.deepcopy(current["custom_sources"])
         )
         payload = {
             "builtin_enabled": cur_builtin,
@@ -902,8 +983,9 @@ def save_news_settings(
                 else _normalize_news_category(category)
             ),
         }
+        _news_settings_cache = (NEWS_SETTINGS_FILE, payload)
         _write_json(NEWS_SETTINGS_FILE, payload)
-        return get_news_settings()
+        return _format_news_settings(payload)
 
 
 def add_custom_news_source(
@@ -964,8 +1046,35 @@ def delete_custom_news_source(source_id: str) -> dict[str, Any] | None:
         return save_news_settings(custom_sources=custom)
 
 
-def get_terminal_settings() -> dict[str, Any]:
+def _normalize_terminal_settings(data: Any) -> dict[str, Any]:
+    raw = data if isinstance(data, dict) else {}
+    default_path = raw.get("default_terminal_path")
+    clean_default = (
+        os.path.normcase(os.path.abspath(default_path))
+        if isinstance(default_path, str) and default_path.strip()
+        else None
+    )
+    known = raw.get("known_terminals")
+    offsets = raw.get("server_offsets")
+    return {
+        "default_terminal_path": clean_default,
+        "default_terminal_display_path": str(default_path).strip()
+        if isinstance(default_path, str) and default_path.strip()
+        else None,
+        "known_terminals": copy.deepcopy(known) if isinstance(known, dict) else {},
+        "server_offsets": {
+            str(k): int(v)
+            for k, v in (offsets.items() if isinstance(offsets, dict) else ())
+            if isinstance(v, (int, float))
+        },
+    }
+
+
+def _get_terminal_settings_cached() -> dict[str, Any]:
+    global _terminal_settings_cache
     with _lock:
+        if _terminal_settings_cache is not None and _terminal_settings_cache[0] == TERMINAL_SETTINGS_FILE:
+            return _terminal_settings_cache[1]
         data = _read_json(
             TERMINAL_SETTINGS_FILE,
             {
@@ -974,26 +1083,14 @@ def get_terminal_settings() -> dict[str, Any]:
                 "server_offsets": {},
             },
         )
-        default_path = data.get("default_terminal_path")
-        clean_default = (
-            os.path.normcase(os.path.abspath(default_path))
-            if isinstance(default_path, str) and default_path.strip()
-            else None
-        )
-        known = data.get("known_terminals")
-        offsets = data.get("server_offsets")
-        return {
-            "default_terminal_path": clean_default,
-            "default_terminal_display_path": str(default_path).strip()
-            if isinstance(default_path, str) and default_path.strip()
-            else None,
-            "known_terminals": dict(known) if isinstance(known, dict) else {},
-            "server_offsets": {
-                str(k): int(v)
-                for k, v in (offsets.items() if isinstance(offsets, dict) else ())
-                if isinstance(v, (int, float))
-            },
-        }
+        normalized = _normalize_terminal_settings(data)
+        _terminal_settings_cache = (TERMINAL_SETTINGS_FILE, normalized)
+        return normalized
+
+
+def get_terminal_settings() -> dict[str, Any]:
+    with _lock:
+        return copy.deepcopy(_get_terminal_settings_cached())
 
 
 def save_terminal_settings(
@@ -1002,8 +1099,9 @@ def save_terminal_settings(
     known_terminals: dict[str, Any] | None = None,
     server_offsets: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    global _terminal_settings_cache
     with _lock:
-        current = get_terminal_settings()
+        current = _get_terminal_settings_cached()
         if default_terminal_path is ...:
             next_default = current["default_terminal_display_path"]
         elif isinstance(default_terminal_path, str) and default_terminal_path.strip():
@@ -1013,28 +1111,34 @@ def save_terminal_settings(
 
         payload = {
             "default_terminal_path": next_default,
-            "known_terminals": current["known_terminals"]
+            "known_terminals": copy.deepcopy(current["known_terminals"])
             if known_terminals is None
-            else dict(known_terminals),
-            "server_offsets": current["server_offsets"]
+            else copy.deepcopy(dict(known_terminals)),
+            "server_offsets": dict(current["server_offsets"])
             if server_offsets is None
             else {str(k): int(v) for k, v in server_offsets.items()},
         }
-        _write_json(TERMINAL_SETTINGS_FILE, payload)
-        return get_terminal_settings()
+        normalized = _normalize_terminal_settings(payload)
+        if normalized != current or not TERMINAL_SETTINGS_FILE.exists():
+            _write_json(TERMINAL_SETTINGS_FILE, payload)
+        _terminal_settings_cache = (TERMINAL_SETTINGS_FILE, normalized)
+        return copy.deepcopy(normalized)
 
 
 def upsert_terminal_metadata(path: str, meta: dict[str, Any]) -> None:
     if not path.strip():
         return
-    key = os.path.normcase(os.path.abspath(path))
+    abs_path = os.path.abspath(path)
+    key = os.path.normcase(abs_path)
     with _lock:
-        current = get_terminal_settings()
-        known = dict(current["known_terminals"])
-        prev = known.get(key)
+        current = _get_terminal_settings_cached()
+        prev = current["known_terminals"].get(key)
         merged = dict(prev) if isinstance(prev, dict) else {}
         merged.update(meta)
-        merged["path"] = os.path.abspath(path)
+        merged["path"] = abs_path
+        if isinstance(prev, dict) and prev == merged:
+            return
+        known = dict(current["known_terminals"])
         known[key] = merged
         save_terminal_settings(known_terminals=known)
 
@@ -1043,8 +1147,11 @@ def save_server_offset(server_name: str, offset_sec: int) -> None:
     clean = server_name.strip()
     if not clean:
         return
+    next_offset = int(offset_sec)
     with _lock:
-        current = get_terminal_settings()
+        current = _get_terminal_settings_cached()
+        if current["server_offsets"].get(clean) == next_offset:
+            return
         offsets = dict(current["server_offsets"])
-        offsets[clean] = int(offset_sec)
+        offsets[clean] = next_offset
         save_terminal_settings(server_offsets=offsets)

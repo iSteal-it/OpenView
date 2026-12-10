@@ -236,6 +236,11 @@ def main() -> int:
         def cleanup() -> None:
             kill_tree(frontend_proc)
             kill_tree(backend_proc)
+            if job:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(job)
+                except Exception:
+                    pass
             remove_pids()
 
         restart_requested = False

@@ -48,6 +48,8 @@ _FEED_CACHE: dict[str, tuple[float, Any]] = {}
 _ARTICLE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _IMAGE_CACHE: dict[str, tuple[float, bytes, str]] = {}
 _ITEM_INDEX: dict[str, dict[str, Any]] = {}
+_PUBLIC_HOST_DNS_CACHE: dict[str, tuple[float, bool]] = {}
+_DNS_CACHE_TTL_SEC = 60.0
 
 _THREAD_LOCAL = threading.local()
 _INFLIGHT_LOCK = threading.Lock()
@@ -301,14 +303,29 @@ def _validate_public_http_url(raw_url: str) -> str:
     except ValueError as exc:
         if "not allowed" in str(exc):
             raise
+        now_mono = time.monotonic()
+        with _CACHE_LOCK:
+            cached_dns = _PUBLIC_HOST_DNS_CACHE.get(host)
+            if cached_dns is not None and (now_mono - cached_dns[0]) < _DNS_CACHE_TTL_SEC:
+                if not cached_dns[1]:
+                    raise ValueError("Resolved host points to a private/local IP")
+                return url
         # Hostname: resolve and ensure it doesn't point to loopback/private network
         try:
             infos = socket.getaddrinfo(host, None)
+            is_public = True
             for info in infos:
                 addr = info[4][0]
                 ip = ipaddress.ip_address(addr.split("%")[0])
                 if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                    raise ValueError("Resolved host points to a private/local IP")
+                    is_public = False
+                    break
+            with _CACHE_LOCK:
+                if len(_PUBLIC_HOST_DNS_CACHE) >= 512:
+                    _PUBLIC_HOST_DNS_CACHE.clear()
+                _PUBLIC_HOST_DNS_CACHE[host] = (now_mono, is_public)
+            if not is_public:
+                raise ValueError("Resolved host points to a private/local IP")
         except socket.gaierror:
             pass
     return url
@@ -471,6 +488,7 @@ def _http_get_text(
     timeout: float = 12.0,
     force_refresh: bool = False,
     max_bytes: int | None = None,
+    _depth: int = 0,
 ) -> str:
     cache_key = f"{url}#cap={max_bytes}" if max_bytes is not None else url
     now_mono = time.monotonic()
@@ -509,7 +527,7 @@ def _http_get_text(
             _INFLIGHT_EVENTS[cache_key] = own_evt
 
     if wait_evt is not None:
-        wait_evt.wait(timeout=timeout + 2.0)
+        completed = wait_evt.wait(timeout=timeout + 2.0)
         with _CACHE_LOCK:
             cached_after = _FEED_CACHE.get(cache_key)
             if cached_after is not None and (time.monotonic() - float(cached_after[0])) < FEED_STALE_MAX_SEC:
@@ -517,7 +535,17 @@ def _http_get_text(
             cool_after = _ERROR_COOLDOWN.get(cache_key)
             if not force_refresh and cool_after is not None and time.monotonic() < cool_after[0]:
                 raise RuntimeError(f"Cooldown active ({cool_after[1]}): {cool_after[2]}")
-        return _http_get_text(url, timeout=timeout, force_refresh=force_refresh, max_bytes=max_bytes)
+        if not completed:
+            raise TimeoutError(f"Timed out waiting for feed request: {url}")
+        if _depth >= 1:
+            raise RuntimeError(f"Concurrent feed request failed to populate cache: {url}")
+        return _http_get_text(
+            url,
+            timeout=timeout,
+            force_refresh=force_refresh,
+            max_bytes=max_bytes,
+            _depth=_depth + 1,
+        )
 
     assert own_evt is not None
     try:
@@ -2577,6 +2605,7 @@ def _fetch_image_sync(url: str, fallback_url: str = "") -> tuple[bytes, str]:
 
     last_err: Exception | None = None
     for cand in candidates:
+        resp = None
         try:
             resp = _safe_requests_get(
                 cand,
@@ -2606,6 +2635,9 @@ def _fetch_image_sync(url: str, fallback_url: str = "") -> tuple[bytes, str]:
         except Exception as exc:
             last_err = exc
             continue
+        finally:
+            if resp is not None:
+                resp.close()
 
     raise RuntimeError(f"Failed to fetch image: {last_err}")
 

@@ -442,6 +442,15 @@ export class RawChartingLiveBridge {
 }
 
 function dedupSortBars(bars: OHLCV[]): OHLCV[] {
+  if (bars.length <= 1) return bars;
+  let strictAsc = true;
+  for (let i = 1; i < bars.length; i += 1) {
+    if (bars[i].time <= bars[i - 1].time) {
+      strictAsc = false;
+      break;
+    }
+  }
+  if (strictAsc) return bars;
   const dedup = new Map<number, OHLCV>();
   for (const b of bars) {
     dedup.set(b.time, b);

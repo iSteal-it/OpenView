@@ -23,6 +23,7 @@ interface SymbolHistoryCache {
   digits: number;
   covered: TimeInterval[];
   closedById: Map<string, Mt5ClosedTrade>;
+  closedTradesList: Mt5ClosedTrade[];
   openPositions: Mt5OpenPosition[];
   lastOpenSyncMs: number;
 }
@@ -826,6 +827,7 @@ export function createMt5TradeHistoryController(
         digits: 5,
         covered: [],
         closedById: new Map(),
+        closedTradesList: [],
         openPositions: [],
         lastOpenSyncMs: 0,
       };
@@ -863,7 +865,7 @@ export function createMt5TradeHistoryController(
       enabled: true,
       accountCurrency: acctCcy,
       digits: entry.digits,
-      closedTrades: Array.from(entry.closedById.values()),
+      closedTrades: entry.closedTradesList,
       openPositions: entry.openPositions,
       replayActive: replayState.active,
       replayCursorTime: replayState.cursorTime ?? null,
@@ -1024,6 +1026,9 @@ export function createMt5TradeHistoryController(
 
         for (const tr of res.closed_trades) {
           entry.closedById.set(tr.id, tr);
+        }
+        if (res.closed_trades.length > 0) {
+          entry.closedTradesList = Array.from(entry.closedById.values());
         }
         entry.openPositions = Array.isArray(res.open_positions) ? res.open_positions : [];
         const syncedNow = clockCorrection.now();

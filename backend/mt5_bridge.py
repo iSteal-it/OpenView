@@ -72,6 +72,8 @@ DEAL_REASON_MAP: dict[int, str] = {
 
 
 _NY17_DST_BOUNDS_MS: dict[int, tuple[int, int]] = {}
+_NY17_YEAR_SEGMENTS: dict[int, tuple[tuple[int, int, int, int], ...]] = {}
+_DST_GUARD_MS = 4 * 3_600_000
 
 
 def _ny17_dst_bounds_ms(year: int) -> tuple[int, int]:
@@ -91,6 +93,23 @@ def _ny17_dst_bounds_ms(year: int) -> tuple[int, int]:
     return bounds
 
 
+def _ny17_year_segments(year: int) -> tuple[tuple[int, int, int, int], ...]:
+    """Return safe server-ms segments (srv_lo, srv_hi, offset_ms, yr_end_utc_ms) away from DST edges."""
+    cached = _NY17_YEAR_SEGMENTS.get(year)
+    if cached is not None:
+        return cached
+    yr_start_ms = int(datetime(year, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    yr_end_ms = int(datetime(year + 1, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    dst_start_ms, dst_end_ms = _ny17_dst_bounds_ms(year)
+    segs = (
+        (yr_start_ms + _DST_GUARD_MS, dst_start_ms - _DST_GUARD_MS, 7_200_000, yr_end_ms),
+        (dst_start_ms + _DST_GUARD_MS, dst_end_ms - _DST_GUARD_MS, 10_800_000, yr_end_ms),
+        (dst_end_ms + _DST_GUARD_MS, yr_end_ms - _DST_GUARD_MS, 7_200_000, yr_end_ms),
+    )
+    _NY17_YEAR_SEGMENTS[year] = segs
+    return segs
+
+
 def _expected_ny17_offset_ms(utc_ms: float) -> int:
     """Return NY 17:00 rollover (EET/EEST) MT5 server UTC offset in ms (UTC+2/+3)."""
     year = time.gmtime(utc_ms / 1000.0).tm_year
@@ -108,6 +127,36 @@ def _server_ms_to_utc_ms(server_ms: int, fixed_offset_ms: int | None = None) -> 
     if refined != offset:
         utc_cand = server_ms - refined
     return utc_cand
+
+
+def _batch_server_times_to_utc_ms(
+    server_times: list[int],
+    fixed_offset_ms: int | None = None,
+    *,
+    unit_ms: int = 1000,
+) -> list[int]:
+    """Fast-path conversion for many sorted server timestamps with exact fallback near DST bounds."""
+    if fixed_offset_ms is not None:
+        if unit_ms == 1:
+            return [t - fixed_offset_ms for t in server_times]
+        return [t * unit_ms - fixed_offset_ms for t in server_times]
+    out: list[int] = []
+    seg_lo = 0
+    seg_hi = -1
+    seg_off = 7_200_000
+    for t in server_times:
+        srv_ms = t if unit_ms == 1 else t * unit_ms
+        if seg_lo <= srv_ms < seg_hi:
+            out.append(srv_ms - seg_off)
+            continue
+        utc_ms = _server_ms_to_utc_ms(srv_ms, None)
+        out.append(utc_ms)
+        yr = time.gmtime(utc_ms / 1000.0).tm_year
+        for lo, hi, off, _ in _ny17_year_segments(yr):
+            if lo <= srv_ms < hi:
+                seg_lo, seg_hi, seg_off = lo, hi, off
+                break
+    return out
 
 
 def _utc_ms_to_server_ms(utc_ms: int, fixed_offset_ms: int | None = None) -> int:
@@ -221,7 +270,9 @@ class RawChartingMT5Bridge:
         self._symbol_meta_cache: dict[str, dict[str, str]] = {}
         self._d1_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._rates_cache: dict[tuple[str, int], tuple[float, int, Any]] = {}
+        self._genesis_miss_cache: dict[tuple[str, int], tuple[float, int]] = {}
         self._sec_poll_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._active_target_pids: list[int] = []
         self._current_server: str = ""
         self._detected_offset_ms: int | None = None
         self._chart_requests_pending = 0
@@ -330,6 +381,20 @@ class RawChartingMT5Bridge:
         self._backward_streak = 0
         self._backward_ref_offset = None
 
+    def _is_active_target_pid_alive(self) -> bool:
+        """O(1) liveness verification for the already-attached terminal PIDs."""
+        if not self._initialized or not self.terminal_path_norm or not self._active_target_pids:
+            return False
+        for pid in self._active_target_pids:
+            try:
+                proc = psutil.Process(pid)
+                exe = proc.exe()
+                if exe and os.path.normcase(os.path.abspath(exe)) == self.terminal_path_norm:
+                    return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+        return False
+
     def _force_shutdown(self) -> None:
         if self._initialized:
             try:
@@ -337,11 +402,13 @@ class RawChartingMT5Bridge:
             except Exception:
                 pass
             self._initialized = False
+        self._active_target_pids = []
         self._selected_symbols.clear()
         self._symbol_aliases.clear()
         self._symbol_meta_cache.clear()
         self._d1_cache.clear()
         self._rates_cache.clear()
+        self._genesis_miss_cache.clear()
         self._sec_poll_cache.clear()
         self._reset_server_clock()
 
@@ -464,6 +531,10 @@ class RawChartingMT5Bridge:
         }
 
     def _ensure_connected_sync(self, *, reset_if_missing: bool = False) -> dict[str, Any]:
+        # Fast path: skip full process enumeration when already attached and our PID is still alive.
+        if not reset_if_missing and self._is_active_target_pid_alive():
+            return self._verify_terminal_identity()
+
         # CRITICAL MULTI-MT5 RULE: Verify exact running process BEFORE calling mt5.initialize.
         target, offline_msg = self._resolve_target_terminal_sync(reset_if_missing=reset_if_missing)
         if target is None:
@@ -476,6 +547,8 @@ class RawChartingMT5Bridge:
         if self.terminal_path_norm != target["norm_path"]:
             self._force_shutdown()
             self._set_target_terminal(target["path"], pinned=False)
+
+        self._active_target_pids = list(target.get("pids") or [])
 
         if not self._initialized:
             assert self.terminal_path is not None
@@ -1129,16 +1202,17 @@ class RawChartingMT5Bridge:
         ordered = sorted(buckets.values(), key=lambda b: b[0])
         if spec.is_intraday:
             fixed_offset = self._active_fixed_offset_ms()
+            utc_times = _batch_server_times_to_utc_ms([b[0] for b in ordered], fixed_offset_ms=fixed_offset)
             return [
                 {
-                    "time": _server_ms_to_utc_ms(b[0] * 1000, fixed_offset_ms=fixed_offset),
+                    "time": utc_ms,
                     "open": float(b[1]),
                     "high": float(b[2]),
                     "low": float(b[3]),
                     "close": float(b[4]),
                     "volume": int(b[5]),
                 }
-                for b in ordered
+                for b, utc_ms in zip(ordered, utc_times)
             ]
         return [
             {
@@ -1219,16 +1293,21 @@ class RawChartingMT5Bridge:
 
         fixed_offset = self._active_fixed_offset_ms()
         ordered = sorted(buckets.values(), key=lambda b: b[0])
+        utc_times = _batch_server_times_to_utc_ms(
+            [b[0] for b in ordered],
+            fixed_offset_ms=fixed_offset,
+            unit_ms=1,
+        )
         return [
             {
-                "time": _server_ms_to_utc_ms(b[0], fixed_offset_ms=fixed_offset),
+                "time": utc_ms,
                 "open": float(b[1]),
                 "high": float(b[2]),
                 "low": float(b[3]),
                 "close": float(b[4]),
                 "volume": int(b[5]),
             }
-            for b in ordered
+            for b, utc_ms in zip(ordered, utc_times)
         ]
 
     def _get_seconds_bars_sync(
@@ -1345,27 +1424,42 @@ class RawChartingMT5Bridge:
             def _has_older_rate(cand: Any) -> bool:
                 if cand is None or len(cand) == 0:
                     return False
-                return any(
-                    (
-                        self._server_ms_to_utc_ms(int(r["time"]) * 1000)
-                        if is_intraday
-                        else int(r["time"]) * 1000
-                    )
-                    < target_to_ms
-                    for r in cand
-                )
+                min_t = int(np.min(cand["time"]))
+                min_utc_ms = self._server_ms_to_utc_ms(min_t * 1000) if is_intraday else min_t * 1000
+                return min_utc_ms < target_to_ms
 
             rates = mt5.copy_rates_from(actual_symbol, tf_val, dt, fetch_count)
             # Cold historical scroll-back beyond MT5's local disk cache triggers an async server download;
             # briefly retry when MT5 returns None/empty or only the boundary bar at `to_ms`.
+            genesis_key = (actual_symbol, tf_val)
             if not _has_older_rate(rates):
-                for _ in range(4):
-                    time.sleep(0.15)
-                    candidate = mt5.copy_rates_from(actual_symbol, tf_val, dt, fetch_count)
-                    if candidate is not None and len(candidate) > 0:
-                        rates = candidate
-                        if _has_older_rate(candidate):
-                            break
+                miss = self._genesis_miss_cache.get(genesis_key)
+                recently_at_genesis = (
+                    miss is not None
+                    and (time.monotonic() - miss[0]) < 20.0
+                    and target_to_ms <= miss[1]
+                )
+                if not recently_at_genesis:
+                    empty_streak = 1 if (rates is None or len(rates) == 0) else 0
+                    for _ in range(3):
+                        time.sleep(0.12)
+                        candidate = mt5.copy_rates_from(actual_symbol, tf_val, dt, fetch_count)
+                        if candidate is not None and len(candidate) > 0:
+                            rates = candidate
+                            empty_streak = 0
+                            if _has_older_rate(candidate):
+                                break
+                        else:
+                            empty_streak += 1
+                            if empty_streak >= 2:
+                                break
+                if not _has_older_rate(rates):
+                    if len(self._genesis_miss_cache) >= 64:
+                        oldest_gk = min(self._genesis_miss_cache.items(), key=lambda kv: kv[1][0])[0]
+                        self._genesis_miss_cache.pop(oldest_gk, None)
+                    self._genesis_miss_cache[genesis_key] = (time.monotonic(), target_to_ms)
+                else:
+                    self._genesis_miss_cache.pop(genesis_key, None)
             if rates is None or len(rates) == 0:
                 # Reached MT5 history genesis before `to_ms` (or MT5 is still syncing older history).
                 return {
@@ -1424,16 +1518,19 @@ class RawChartingMT5Bridge:
             tv_list = rates["tick_volume"].tolist()
             rv_list = rates["real_volume"].tolist()
             if is_intraday:
+                utc_times = _batch_server_times_to_utc_ms(t_list, fixed_offset_ms=fixed_offset)
                 bars = [
                     {
-                        "time": _server_ms_to_utc_ms(t * 1000, fixed_offset_ms=fixed_offset),
+                        "time": utc_ms,
                         "open": float(o),
                         "high": float(h),
                         "low": float(l),
                         "close": float(c),
                         "volume": int(rv) if rv > 0 else int(tv),
                     }
-                    for t, o, h, l, c, tv, rv in zip(t_list, o_list, h_list, l_list, c_list, tv_list, rv_list)
+                    for utc_ms, o, h, l, c, tv, rv in zip(
+                        utc_times, o_list, h_list, l_list, c_list, tv_list, rv_list
+                    )
                 ]
             else:
                 bars = [
@@ -1653,11 +1750,6 @@ class RawChartingMT5Bridge:
                 tick_ms = _extract_tick_ms(tick)
                 if tick_ms > max_tick_ms:
                     max_tick_ms = tick_ms
-                price = 0.0
-                if tick is not None:
-                    price = float(tick.bid if tick.bid > 0 else (tick.last if tick.last > 0 else info.bid))
-                else:
-                    price = float(info.bid or info.last or 0.0)
 
                 digits = int(info.digits)
                 point = float(getattr(info, "point", 0.0) or 0.0)

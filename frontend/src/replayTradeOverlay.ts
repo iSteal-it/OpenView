@@ -176,7 +176,17 @@ export function attachReplayTradeOverlay(deps: ReplayTradeOverlayDeps): ReplayTr
     }
   }
 
+  let domPillsVisible = false;
+  let lastOverlayBoxSig = '';
+  let lastBadgeSig = '';
+
   function clearDomPills() {
+    if (!domPillsVisible && pillMap.size === 0 && lastOverlayBoxSig === '' && lastBadgeSig === '') {
+      return;
+    }
+    domPillsVisible = false;
+    lastOverlayBoxSig = '';
+    lastBadgeSig = '';
     if (domOverlayEl) {
       domOverlayEl.classList.add('hidden');
     }
@@ -736,11 +746,18 @@ export function attachReplayTradeOverlay(deps: ReplayTradeOverlayDeps): ReplayTr
 
     const { coords, scale, bounds } = lastArgs;
     const rightGutter = Math.max(0, plotEl.clientWidth - coords.width);
-    domOverlayEl.classList.remove('hidden');
-    domOverlayEl.style.top = `${bounds.top}px`;
-    domOverlayEl.style.height = `${Math.max(0, bounds.height)}px`;
-    domOverlayEl.style.right = `${rightGutter}px`;
-    domOverlayEl.style.left = '0px';
+    const boxSig = `${bounds.top}|${bounds.height}|${rightGutter}`;
+    if (!domPillsVisible) {
+      domOverlayEl.classList.remove('hidden');
+      domPillsVisible = true;
+    }
+    if (boxSig !== lastOverlayBoxSig) {
+      lastOverlayBoxSig = boxSig;
+      domOverlayEl.style.top = `${bounds.top}px`;
+      domOverlayEl.style.height = `${Math.max(0, bounds.height)}px`;
+      domOverlayEl.style.right = `${rightGutter}px`;
+      domOverlayEl.style.left = '0px';
+    }
 
     const wantedKeys = new Set<string>();
     interface PlacedPill {
@@ -761,16 +778,30 @@ export function attachReplayTradeOverlay(deps: ReplayTradeOverlayDeps): ReplayTr
         const key = `${pos.id}:entry`;
         wantedKeys.add(key);
         const pill = getOrCreatePill(key, 'entry', pos);
-        pill.className = `rp-chart-pill rp-pill-entry rp-side-${pos.side.toLowerCase()}`;
-        const main = pill.querySelector('.rp-chart-pill-main') as HTMLElement;
+        const sideLower = pos.side.toLowerCase();
+        if (pill.dataset.side !== sideLower) {
+          pill.dataset.side = sideLower;
+          pill.className = `rp-chart-pill rp-pill-entry rp-side-${sideLower}`;
+        }
         const net = pos.netPnlUsd;
         const netStr = formatUsdSigned(net);
         const netCls = net >= 0 ? 'pos' : 'neg';
-        main.innerHTML = `<span class="rp-pill-tag">${pos.side} ${pos.lots.toFixed(2)}</span><span class="rp-pill-pnl ${netCls}">${netStr}</span>`;
-        const quickSl = pill.querySelector<HTMLButtonElement>('[data-role="quick-sl"]');
-        const quickTp = pill.querySelector<HTMLButtonElement>('[data-role="quick-tp"]');
-        if (quickSl) quickSl.classList.toggle('is-set', pos.sl !== null);
-        if (quickTp) quickTp.classList.toggle('is-set', pos.tp !== null);
+        const entryHtml = `<span class="rp-pill-tag">${pos.side} ${pos.lots.toFixed(2)}</span><span class="rp-pill-pnl ${netCls}">${netStr}</span>`;
+        if (pill.dataset.htmlSig !== entryHtml) {
+          pill.dataset.htmlSig = entryHtml;
+          const main = pill.querySelector('.rp-chart-pill-main') as HTMLElement;
+          main.innerHTML = entryHtml;
+        }
+        const slFlag = pos.sl !== null ? '1' : '0';
+        if (pill.dataset.slSet !== slFlag) {
+          pill.dataset.slSet = slFlag;
+          pill.querySelector<HTMLButtonElement>('[data-role="quick-sl"]')?.classList.toggle('is-set', pos.sl !== null);
+        }
+        const tpFlag = pos.tp !== null ? '1' : '0';
+        if (pill.dataset.tpSet !== tpFlag) {
+          pill.dataset.tpSet = tpFlag;
+          pill.querySelector<HTMLButtonElement>('[data-role="quick-tp"]')?.classList.toggle('is-set', pos.tp !== null);
+        }
         placed.push({ el: pill, idealY: entryYRel });
       }
 
@@ -794,8 +825,12 @@ export function attachReplayTradeOverlay(deps: ReplayTradeOverlayDeps): ReplayTr
             currentBid,
             lookupRate: deps.lookupRate,
           });
-          const main = pill.querySelector('.rp-chart-pill-main') as HTMLElement;
-          main.innerHTML = `<span class="rp-pill-tag">SL</span><span>${formatPrice(slPrice, pos.digits)}</span><span class="rp-pill-impact">${formatUsdSigned(impact.usd)} (${impact.pips >= 0 ? '+' : ''}${impact.pips}p)</span>`;
+          const slHtml = `<span class="rp-pill-tag">SL</span><span>${formatPrice(slPrice, pos.digits)}</span><span class="rp-pill-impact">${formatUsdSigned(impact.usd)} (${impact.pips >= 0 ? '+' : ''}${impact.pips}p)</span>`;
+          if (pill.dataset.htmlSig !== slHtml) {
+            pill.dataset.htmlSig = slHtml;
+            const main = pill.querySelector('.rp-chart-pill-main') as HTMLElement;
+            main.innerHTML = slHtml;
+          }
           placed.push({ el: pill, idealY: slYRel });
         }
       }
@@ -820,8 +855,12 @@ export function attachReplayTradeOverlay(deps: ReplayTradeOverlayDeps): ReplayTr
             currentBid,
             lookupRate: deps.lookupRate,
           });
-          const main = pill.querySelector('.rp-chart-pill-main') as HTMLElement;
-          main.innerHTML = `<span class="rp-pill-tag">TP</span><span>${formatPrice(tpPrice, pos.digits)}</span><span class="rp-pill-impact">${formatUsdSigned(impact.usd)} (${impact.pips >= 0 ? '+' : ''}${impact.pips}p)</span>`;
+          const tpHtml = `<span class="rp-pill-tag">TP</span><span>${formatPrice(tpPrice, pos.digits)}</span><span class="rp-pill-impact">${formatUsdSigned(impact.usd)} (${impact.pips >= 0 ? '+' : ''}${impact.pips}p)</span>`;
+          if (pill.dataset.htmlSig !== tpHtml) {
+            pill.dataset.htmlSig = tpHtml;
+            const main = pill.querySelector('.rp-chart-pill-main') as HTMLElement;
+            main.innerHTML = tpHtml;
+          }
           placed.push({ el: pill, idealY: tpYRel });
         }
       }
@@ -845,7 +884,11 @@ export function attachReplayTradeOverlay(deps: ReplayTradeOverlayDeps): ReplayTr
       if (top < prevBottom + 3) {
         top = Math.min(maxTop, prevBottom + 3);
       }
-      item.el.style.top = `${Math.round(top)}px`;
+      const roundedTop = String(Math.round(top));
+      if (item.el.dataset.topPx !== roundedTop) {
+        item.el.dataset.topPx = roundedTop;
+        item.el.style.top = `${roundedTop}px`;
+      }
       prevBottom = top + 22;
     }
 
@@ -867,17 +910,24 @@ export function attachReplayTradeOverlay(deps: ReplayTradeOverlayDeps): ReplayTr
         });
         const label = drag.activeKind === 'tp' ? 'Take Profit' : 'Stop Loss';
         const priceStr = formatPrice(drag.previewPrice, pos.digits);
-        const yRel = Math.max(8, Math.min(bounds.height - 30, drag.currY - bounds.top - 12));
-        dragBadgeEl.classList.remove('hidden', 'is-sl', 'is-tp', 'is-invalid');
-        dragBadgeEl.classList.add(drag.valid ? `is-${drag.activeKind}` : 'is-invalid');
-        dragBadgeEl.style.top = `${Math.round(yRel)}px`;
-        dragBadgeEl.textContent = drag.valid
+        const yRel = Math.round(Math.max(8, Math.min(bounds.height - 30, drag.currY - bounds.top - 12)));
+        const txt = drag.valid
           ? `${label}: ${priceStr} · ${formatUsdSigned(impact.usd)} (${impact.pips >= 0 ? '+' : ''}${impact.pips}p)`
           : drag.invalidMsg || 'Invalid stop level';
-      } else {
+        const nextBadgeSig = `${drag.valid ? drag.activeKind : 'invalid'}|${yRel}|${txt}`;
+        if (nextBadgeSig !== lastBadgeSig) {
+          lastBadgeSig = nextBadgeSig;
+          dragBadgeEl.classList.remove('hidden', 'is-sl', 'is-tp', 'is-invalid');
+          dragBadgeEl.classList.add(drag.valid ? `is-${drag.activeKind}` : 'is-invalid');
+          dragBadgeEl.style.top = `${yRel}px`;
+          dragBadgeEl.textContent = txt;
+        }
+      } else if (lastBadgeSig !== '') {
+        lastBadgeSig = '';
         dragBadgeEl.classList.add('hidden');
       }
-    } else if (dragBadgeEl) {
+    } else if (dragBadgeEl && lastBadgeSig !== '') {
+      lastBadgeSig = '';
       dragBadgeEl.classList.add('hidden');
     }
   }

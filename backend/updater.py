@@ -574,21 +574,26 @@ class UpdateManager:
                 timeout=(8.0, 30.0),
                 stream=True,
             )
-            resp.raise_for_status()
-            total_len = int(resp.headers.get("content-length") or 0)
-            received = 0
-            with tmp_zip.open("wb") as out_f:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    received += len(chunk)
-                    if received > MAX_UPDATE_ZIP_BYTES:
-                        raise ValueError("Update archive exceeds 250 MB safety limit.")
-                    out_f.write(chunk)
-                    if total_len > 0:
-                        pct = min(99, int((received * 100) / total_len))
-                        self._update_state(download_progress=pct)
-            resp.close()
+            try:
+                resp.raise_for_status()
+                total_len = int(resp.headers.get("content-length") or 0)
+                received = 0
+                last_pct = -1
+                with tmp_zip.open("wb") as out_f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        received += len(chunk)
+                        if received > MAX_UPDATE_ZIP_BYTES:
+                            raise ValueError("Update archive exceeds 250 MB safety limit.")
+                        out_f.write(chunk)
+                        if total_len > 0:
+                            pct = min(99, int((received * 100) / total_len))
+                            if pct != last_pct:
+                                last_pct = pct
+                                self._update_state(download_progress=pct)
+            finally:
+                resp.close()
 
             if DOWNLOAD_ZIP_PATH.exists():
                 DOWNLOAD_ZIP_PATH.unlink()

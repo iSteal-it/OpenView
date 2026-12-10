@@ -127,6 +127,32 @@ interface StoredWatchlistMirror {
 interface RowDomRefs {
   rowEl: HTMLDivElement;
   cells: Map<WatchlistColumnKey, HTMLSpanElement>;
+  lastTick: WatchlistTick | undefined;
+}
+
+function watchlistTickVisualEqual(
+  a: WatchlistTick | undefined,
+  b: WatchlistTick | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.price === b.price &&
+    a.bid === b.bid &&
+    a.ask === b.ask &&
+    a.spread === b.spread &&
+    a.high === b.high &&
+    a.low === b.low &&
+    a.open === b.open &&
+    a.prev_close === b.prev_close &&
+    a.change === b.change &&
+    a.change_pct === b.change_pct &&
+    a.volume === b.volume &&
+    a.time_ms === b.time_ms &&
+    a.swap_long === b.swap_long &&
+    a.swap_short === b.swap_short &&
+    a.digits === b.digits
+  );
 }
 
 function loadEnabledColumns(): WatchlistColumnKey[] {
@@ -397,6 +423,7 @@ export function initWatchlistPanel(deps: WatchlistPanelDeps): WatchlistPanelHand
   const rowDomMap = new Map<string, RowDomRefs>();
   let isOpen = !ui.panel.classList.contains('hidden');
   let dirtyTicks = false;
+  let lastColumnsHeaderSig = '';
 
   let targetSectionId: string | null = null;
   let editingSectionId: string | null = null;
@@ -1987,6 +2014,9 @@ export function initWatchlistPanel(deps: WatchlistPanelDeps): WatchlistPanelHand
   function renderColumnsHeader(): void {
     const defs = getActiveColumnDefs();
     const { colTemplate, minTotalWidthPx } = computeLayoutWidths(defs);
+    const sig = `${colTemplate}|${minTotalWidthPx}`;
+    if (sig === lastColumnsHeaderSig) return;
+    lastColumnsHeaderSig = sig;
     ui.colsRow.style.gridTemplateColumns = colTemplate;
     ui.colsRow.style.minWidth = `${minTotalWidthPx}px`;
     ui.list.style.minWidth = `${minTotalWidthPx}px`;
@@ -2333,7 +2363,7 @@ export function initWatchlistPanel(deps: WatchlistPanelDeps): WatchlistPanelHand
       startPointerDrag(ev, 'symbol', itemIdx, row);
     });
 
-    rowDomMap.set(item.symbol, { rowEl: row, cells });
+    rowDomMap.set(item.symbol, { rowEl: row, cells, lastTick: tick });
     return row;
   }
 
@@ -2412,6 +2442,14 @@ export function initWatchlistPanel(deps: WatchlistPanelDeps): WatchlistPanelHand
   function updatePricesInPlace(): void {
     for (const [sym, refs] of rowDomMap.entries()) {
       const tick = tickMap.get(sym);
+      if (watchlistTickVisualEqual(refs.lastTick, tick)) {
+        const timeCell = refs.cells.get('time');
+        if (timeCell && tick) {
+          renderCellContent(timeCell, 'time', tick);
+        }
+        continue;
+      }
+      refs.lastTick = tick;
       for (const [colKey, cellEl] of refs.cells.entries()) {
         renderCellContent(cellEl, colKey, tick);
       }

@@ -132,14 +132,35 @@ export function offsetZoneToMinutes(zone: string): number | null {
   return m[1] === '-' ? -mins : mins;
 }
 
+const offsetDtfCache = new Map<string, Intl.DateTimeFormat>();
+const clockDtfCache = new Map<string, Intl.DateTimeFormat>();
+const timestampDtfCache = new Map<string, Intl.DateTimeFormat>();
+
+function getCachedDtf(
+  cache: Map<string, Intl.DateTimeFormat>,
+  key: string,
+  create: () => Intl.DateTimeFormat,
+): Intl.DateTimeFormat {
+  let dtf = cache.get(key);
+  if (!dtf) {
+    dtf = create();
+    if (cache.size >= 128) cache.clear();
+    cache.set(key, dtf);
+  }
+  return dtf;
+}
+
 export function getZoneOffsetMinutesAt(zone: string, ms: number = Date.now()): number {
   const fixed = offsetZoneToMinutes(zone);
   if (fixed !== null) return fixed;
   try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: zone,
-      timeZoneName: 'shortOffset',
-    }).formatToParts(new Date(ms));
+    const dtf = getCachedDtf(offsetDtfCache, zone, () =>
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: zone,
+        timeZoneName: 'shortOffset',
+      }),
+    );
+    const parts = dtf.formatToParts(new Date(ms));
     const raw = parts.find((p) => p.type === 'timeZoneName')?.value ?? '';
     const m = /^GMT(?:([+-])(\d{1,2})(?::(\d{2}))?)?$/.exec(raw);
     if (!m || !m[1]) return 0;
@@ -280,36 +301,47 @@ export function getLocalSystemTimezone(): string {
 }
 
 export function formatClockTime(ms: number, timeZone: string, withSeconds = true): string {
+  const key = `${withSeconds ? '1' : '0'}:${timeZone}`;
   try {
-    return new Intl.DateTimeFormat('en-GB', {
-      timeZone,
-      hour: '2-digit',
-      minute: '2-digit',
-      ...(withSeconds ? { second: '2-digit' } : {}),
-      hourCycle: 'h23',
-    }).format(new Date(ms));
+    const dtf = getCachedDtf(clockDtfCache, key, () =>
+      new Intl.DateTimeFormat('en-GB', {
+        timeZone,
+        hour: '2-digit',
+        minute: '2-digit',
+        ...(withSeconds ? { second: '2-digit' } : {}),
+        hourCycle: 'h23',
+      }),
+    );
+    return dtf.format(new Date(ms));
   } catch {
-    return new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'UTC',
-      hour: '2-digit',
-      minute: '2-digit',
-      ...(withSeconds ? { second: '2-digit' } : {}),
-      hourCycle: 'h23',
-    }).format(new Date(ms));
+    const fallbackKey = `${withSeconds ? '1' : '0'}:UTC`;
+    const fallback = getCachedDtf(clockDtfCache, fallbackKey, () =>
+      new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'UTC',
+        hour: '2-digit',
+        minute: '2-digit',
+        ...(withSeconds ? { second: '2-digit' } : {}),
+        hourCycle: 'h23',
+      }),
+    );
+    return fallback.format(new Date(ms));
   }
 }
 
 export function formatTimestampInZone(ms: number, timeZone: string): string {
   try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).formatToParts(new Date(ms));
+    const dtf = getCachedDtf(timestampDtfCache, timeZone, () =>
+      new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      }),
+    );
+    const parts = dtf.formatToParts(new Date(ms));
     const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '00';
     return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
   } catch {

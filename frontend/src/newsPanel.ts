@@ -146,6 +146,7 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
   let loadFailed = false;
   let fetchAbort: AbortController | null = null;
   let fetchSeq = 0;
+  let inFlightLoadKey = '';
   let symbolPreloadTimer: number | null = null;
   let isOpen = !ui.panel.classList.contains('hidden');
   let hydrated = false;
@@ -188,6 +189,10 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     ui.countBadge.classList.toggle('hidden', count <= 0);
   }
 
+  function buildLoadKey(): string {
+    return `${currentSymbol}|${activeHours}|${activeCategory}|${pairOnly ? 1 : 0}|${searchQuery}`;
+  }
+
   async function ensureHydratedAndLoad(forceRefresh = false): Promise<void> {
     if (!hydrated) {
       if (!hydratePromise) {
@@ -211,7 +216,7 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
       await hydratePromise;
     }
 
-    if (!forceRefresh && loading && symbolPreloadTimer === null) {
+    if (!forceRefresh && loading && symbolPreloadTimer === null && inFlightLoadKey === buildLoadKey()) {
       if (isOpen) renderNewsList();
       return;
     }
@@ -827,10 +832,14 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
   }
 
   async function loadNews(forceRefresh = false): Promise<boolean> {
+    const reqKey = buildLoadKey();
+    const reqSymbol = currentSymbol;
+    const reqPairOnly = pairOnly;
     fetchAbort?.abort();
     const controller = new AbortController();
     fetchAbort = controller;
     const mySeq = ++fetchSeq;
+    inFlightLoadKey = reqKey;
 
     loading = true;
     loadFailed = false;
@@ -841,10 +850,10 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     try {
       const res = await api.getNews(
         {
-          symbol: currentSymbol,
+          symbol: reqSymbol,
           hours: activeHours,
           category: activeCategory,
-          pair_only: pairOnly,
+          pair_only: reqPairOnly,
           q: searchQuery,
           limit: 50,
           refresh: forceRefresh,
@@ -852,7 +861,9 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
         controller.signal,
       );
       if (mySeq !== fetchSeq || controller.signal.aborted) return false;
+      if (reqPairOnly && reqSymbol !== currentSymbol) return false;
 
+      inFlightLoadKey = '';
       items = res.items || [];
       dirty = false;
       loading = false;
@@ -882,6 +893,7 @@ export function initNewsPanel(deps: NewsPanelDeps): NewsPanelHandle {
     } finally {
       if (mySeq === fetchSeq) {
         loading = false;
+        inFlightLoadKey = '';
         ui.refreshBtn.classList.remove('spinning');
       }
     }

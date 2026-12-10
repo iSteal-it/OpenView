@@ -262,6 +262,12 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
     };
   }
 
+  let lastSurfaceSig = '';
+  let lastLegendSig = '';
+  let lastValuesSig = '';
+  let lastValuesVisible: boolean | null = null;
+  let lastCandleVisible: boolean | null = null;
+
   function applySurfaceTokens() {
     const cfg = chart.renderer.getConfig() as Record<string, any> | null;
     const bg = typeof cfg?.layout?.background === 'string' ? cfg.layout.background : null;
@@ -273,6 +279,11 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
         : darkCanvas
           ? '#e6ebf5'
           : '#131722';
+
+    const sig = `${resolvedBg}|${resolvedText}|${darkCanvas ? 1 : 0}`;
+    if (sig === lastSurfaceSig) return;
+    lastSurfaceSig = sig;
+    lastValuesSig = '';
 
     root.style.setProperty(
       '--ohlc-surface',
@@ -307,7 +318,6 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
     root.classList.toggle('ohlc-stacked', stacked);
     const h = root.offsetHeight;
     if (h > 0) {
-      container.style.setProperty('--ohlc-statusline-height', `${h}px`);
       const extraEl = deps.extraShiftEl;
       const extraVisible =
         Boolean(extraEl) && !extraEl!.classList.contains('hidden') && extraEl!.offsetHeight > 0;
@@ -316,6 +326,10 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
         (extraEl!.dataset.moved !== 'true' ||
           (extraEl!.offsetTop < h + 84 && extraEl!.offsetLeft < 340));
       const extraH = nearTopLeftDock ? extraEl!.offsetHeight + 6 : 0;
+      const sig = `${h}|${extraH}|${compact ? 1 : 0}|${stacked ? 1 : 0}`;
+      if (sig === lastLegendSig) return;
+      lastLegendSig = sig;
+      container.style.setProperty('--ohlc-statusline-height', `${h}px`);
       container.style.setProperty('--ohlc-legend-shift', `${h + 4 + extraH}px`);
     }
   }
@@ -387,23 +401,39 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
   }
 
   function renderValues() {
-    applySurfaceTokens();
-
     const candleVisible = chart.renderer.get('candleVisible') !== false;
-    root.classList.toggle('ohlc-series-hidden', !candleVisible);
+    if (candleVisible !== lastCandleVisible) {
+      lastCandleVisible = candleVisible;
+      root.classList.toggle('ohlc-series-hidden', !candleVisible);
+    }
 
     const bar = resolveDisplayedBar();
-    if (!bar || !candleVisible) {
-      valuesRow.classList.add('hidden');
-      syncLegendShift();
+    const visible = Boolean(bar && candleVisible);
+    if (!visible || !bar) {
+      if (lastValuesVisible !== false) {
+        lastValuesVisible = false;
+        lastValuesSig = '';
+        valuesRow.classList.add('hidden');
+        syncLegendShift();
+      }
       return;
     }
 
-    valuesRow.classList.remove('hidden');
-    root.classList.toggle('ohlc-hovering', hoverBar !== null);
-
+    const hovering = hoverBar !== null;
     const dp = resolveDecimals(bar.close);
     const { ink } = resolveDirectionColors(bar);
+    const nextSig = `${hovering ? 1 : 0}|${dp}|${ink}|${bar.open}|${bar.high}|${bar.low}|${bar.close}`;
+    if (lastValuesVisible === true && nextSig === lastValuesSig) {
+      return;
+    }
+    lastValuesSig = nextSig;
+
+    const visibilityChanged = lastValuesVisible !== true;
+    lastValuesVisible = true;
+    if (visibilityChanged) {
+      valuesRow.classList.remove('hidden');
+    }
+    root.classList.toggle('ohlc-hovering', hovering);
 
     openCell.val.textContent = formatFixedPrice(bar.open, dp);
     highCell.val.textContent = formatFixedPrice(bar.high, dp);
@@ -424,10 +454,13 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
     changeEl.textContent = `${diffText} (${pctText})`;
     changeEl.style.color = ink;
 
-    syncLegendShift();
+    if (visibilityChanged) {
+      syncLegendShift();
+    }
   }
 
   function refreshAll() {
+    applySurfaceTokens();
     renderMarketAndStatus();
     renderValues();
   }
@@ -495,9 +528,11 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
       refreshAll();
     }),
     chart.on('symbol:facts', () => {
+      lastValuesSig = '';
       renderValues();
     }),
     chart.on('theme:changed', () => {
+      applySurfaceTokens();
       renderValues();
     }),
     chart.on('priceStyle:change', () => {
@@ -510,6 +545,8 @@ export function createOhlcStatusline(deps: OhlcStatuslineDeps): OhlcStatuslineHa
       });
     }),
     chart.renderer.onConfigChanged(() => {
+      applySurfaceTokens();
+      lastValuesSig = '';
       renderValues();
     }),
     chart.on('replay:start', () => {

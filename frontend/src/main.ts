@@ -268,6 +268,18 @@ function historyStepForTimeframe(tf: string): number {
 
 async function bootstrap() {
   initGlobalButtonFeedback();
+  const initialStatusPromise = api.getStatus().catch(
+    (): Mt5Status => ({
+      connected: false,
+      status: 'backend_unreachable',
+      message: 'Local MT5 bridge unreachable',
+      server: null,
+      company: null,
+      account_mode: null,
+      terminal_name: null,
+    }),
+  );
+  const initialIndicatorsPromise = api.getIndicators().catch(() => null);
   const prefs = await api.getPreferences().catch(
     (): Preferences => ({
       symbol: 'EURUSD',
@@ -280,6 +292,7 @@ async function bootstrap() {
   void clockCorrection.setServerTimeSource(fetchMt5ServerTime).catch(() => {});
   const localCustom = readLocalCustomPrefs();
   let activeSymbol = stripProviderPrefix(prefs.symbol || 'EURUSD');
+  const initialDrawingsPromise = api.getDrawings(activeSymbol).catch(() => null);
   let activeTf = normalizeTimeframeId(prefs.timeframe) || '1h';
   let customTimeframes: string[] = sanitizeCustomTimeframes(
     Array.isArray(prefs.custom_timeframes)
@@ -731,6 +744,7 @@ async function bootstrap() {
         if (mySeq === switchSeq) {
           switchingMarket = false;
         }
+        hideChartSyncStatus();
       }
 
       mt5TradeHistory?.onAccountChanged();
@@ -839,17 +853,7 @@ async function bootstrap() {
   });
 
   liveBridge.onStatus(applyStatus);
-  api.getStatus().then(applyStatus).catch(() => {
-    applyStatus({
-      connected: false,
-      status: 'backend_unreachable',
-      message: 'Local MT5 bridge unreachable',
-      server: null,
-      company: null,
-      account_mode: null,
-      terminal_name: null,
-    });
-  });
+  void initialStatusPromise.then(applyStatus);
 
   el.retryConnectBtn.addEventListener('click', async () => {
     const status = await api.getStatus(true).catch(() => null);
@@ -872,6 +876,7 @@ async function bootstrap() {
         if (mySeq === switchSeq) {
           switchingMarket = false;
         }
+        hideChartSyncStatus();
       }
     }
   });
@@ -1447,11 +1452,14 @@ async function bootstrap() {
   let restoringDrawings = false;
   let saveDrawingsTimer: number | null = null;
 
-  async function loadDrawingsForSymbol(sym: string) {
+  async function loadDrawingsForSymbol(
+    sym: string,
+    prefetched?: Awaited<ReturnType<typeof api.getDrawings>> | null,
+  ) {
     const clean = stripProviderPrefix(sym);
     restoringDrawings = true;
     try {
-      const res = await api.getDrawings(clean);
+      const res = prefetched ?? (await api.getDrawings(clean));
       chart.drawings.fromJSON({
         version: 1,
         drawings: Array.isArray(res.drawings) ? res.drawings : [],
@@ -1557,7 +1565,7 @@ async function bootstrap() {
     showAppToast(drawingsHidden ? 'Drawings hidden' : 'Drawings shown');
   });
 
-  el.clearDrawingsBtn.addEventListener('click', () => {
+  function clearAllDrawings(feedbackBtn: HTMLButtonElement) {
     if (chart.drawings.all().length === 0) {
       showAppToast('No drawings to clear');
       return;
@@ -1565,13 +1573,25 @@ async function bootstrap() {
     chart.drawings.clear();
     syncDrawingHistoryButtons();
     flushDrawingsSave();
-    flashButtonConfirm(el.clearDrawingsBtn);
+    flashButtonConfirm(feedbackBtn);
     showAppToast('All drawings cleared', 'warn');
+  }
+
+  el.clearDrawingsBtn.addEventListener('click', () => {
+    clearAllDrawings(el.clearDrawingsBtn);
   });
 
+  let dtbDeleteBtnEl: HTMLButtonElement | null = null;
+
   function ensureToolsBarDeleteButton() {
+    if (dtbDeleteBtnEl?.isConnected) return;
     const dtb = el.chartContainer.querySelector<HTMLElement>('.vela-dtb');
-    if (!dtb || dtb.querySelector('#dtb-delete-all-btn')) return;
+    if (!dtb) return;
+    const existing = dtb.querySelector<HTMLButtonElement>('#dtb-delete-all-btn');
+    if (existing) {
+      dtbDeleteBtnEl = existing;
+      return;
+    }
 
     const btn = document.createElement('button');
     btn.id = 'dtb-delete-all-btn';
@@ -1581,14 +1601,7 @@ async function bootstrap() {
     btn.setAttribute('aria-label', 'Delete all drawings');
     btn.innerHTML = `<span class="vela-dtb-hit"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg></span>`;
     btn.addEventListener('click', () => {
-      if (chart.drawings.all().length === 0) {
-        showAppToast('No drawings to clear');
-        return;
-      }
-      chart.drawings.clear();
-      flushDrawingsSave();
-      flashButtonConfirm(btn);
-      showAppToast('All drawings cleared', 'warn');
+      clearAllDrawings(btn);
     });
 
     const collapseBtn = dtb.querySelector('.vela-dtb-collapse');
@@ -1597,6 +1610,7 @@ async function bootstrap() {
     } else {
       dtb.appendChild(btn);
     }
+    dtbDeleteBtnEl = btn;
   }
 
   ensureToolsBarDeleteButton();
@@ -3005,7 +3019,7 @@ async function bootstrap() {
     newsPanel.setOpen(true, false);
   }
   await chart.ready();
-  await loadDrawingsForSymbol(activeSymbol);
+  await loadDrawingsForSymbol(activeSymbol, await initialDrawingsPromise);
 
   if (savedNativeList !== null) {
     for (const item of savedNativeList) {
@@ -3029,12 +3043,11 @@ async function bootstrap() {
   syncChartStyleUI();
 
   try {
-    const indRes = await api.getIndicators();
+    const indRes = (await initialIndicatorsPromise) ?? (await api.getIndicators());
     savedIndicators = indRes.indicators;
-    for (const ind of savedIndicators) {
-      if (ind.active !== false) {
-        await applyIndicatorToChart(ind, false);
-      }
+    const activeToApply = savedIndicators.filter((ind) => ind.active !== false);
+    if (activeToApply.length > 0) {
+      await Promise.all(activeToApply.map((ind) => applyIndicatorToChart(ind, false)));
     }
     renderSavedIndicators();
     renderOnChartIndicators();
@@ -3178,6 +3191,7 @@ async function bootstrap() {
   });
   window.addEventListener('beforeunload', () => {
     flushAllSessionState(true);
+    dtbObserver.disconnect();
     unregisterTimeAxisAction();
     tfPicker?.destroy();
     tzPicker?.destroy();

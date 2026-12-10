@@ -10,6 +10,7 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -1109,6 +1110,7 @@ def _finalize_interrupted_tool_turn(sess: AISession) -> None:
     sess.contents.append(types.Content(role="user", parts=parts))
     sess.pending_backend_parts = []
     sess.last_pending_calls = []
+    sess.pending_call_id_map = {}
 
 
 @dataclass
@@ -1119,10 +1121,12 @@ class AISession:
     contents: list[types.Content] = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
     last_pending_calls: list[dict[str, Any]] = field(default_factory=list)
+    pending_call_id_map: dict[str, str | None] = field(default_factory=dict)
     pending_backend_parts: list[types.Part] = field(default_factory=list)
     turn_rounds_used: int = 0
     turn_model: str | None = None
     turn_fallback_from: str | None = None
+    turn_skill_ids: list[str] = field(default_factory=list)
 
 
 class GeminiChartAgent:
@@ -1131,6 +1135,19 @@ class GeminiChartAgent:
     def __init__(self, bridge: RawChartingMT5Bridge) -> None:
         self._bridge = bridge
         self._sessions: dict[str, AISession] = {}
+        self._clients_lock = threading.Lock()
+        self._clients_by_key: dict[str, genai.Client] = {}
+
+    def _get_client(self, api_key: str) -> genai.Client:
+        with self._clients_lock:
+            client = self._clients_by_key.get(api_key)
+            if client is None:
+                if len(self._clients_by_key) >= 4:
+                    oldest_key = next(iter(self._clients_by_key))
+                    self._clients_by_key.pop(oldest_key, None)
+                client = genai.Client(api_key=api_key)
+                self._clients_by_key[api_key] = client
+            return client
 
     def reset_session(self, session_id: str | None = None) -> None:
         if session_id:
@@ -1412,7 +1429,7 @@ class GeminiChartAgent:
         media_resolution: str = "MEDIUM",
         include_tools: bool = True,
     ) -> Any:
-        client = genai.Client(api_key=api_key)
+        client = self._get_client(api_key)
         all_tools = [types.Tool(function_declarations=FUNCTION_DECLARATIONS)]
         resolved_media = _resolve_media_resolution(media_resolution)
 
@@ -1647,15 +1664,18 @@ class GeminiChartAgent:
                     )
                 sess.pending_backend_parts = precomputed_parts
 
-                pending_payload = [
-                    {
-                        "id": fc.id or uuid.uuid4().hex[:10],
+                pending_id_map: dict[str, str | None] = {}
+                pending_payload: list[dict[str, Any]] = []
+                for fc in frontend_calls:
+                    call_id = fc.id or uuid.uuid4().hex[:10]
+                    pending_id_map[call_id] = fc.id
+                    pending_payload.append({
+                        "id": call_id,
                         "name": fc.name,
                         "args": dict(fc.args or {}),
-                    }
-                    for fc in frontend_calls
-                ]
+                    })
                 sess.last_pending_calls = pending_payload
+                sess.pending_call_id_map = pending_id_map
                 sess.updated_at = time.time()
                 return {
                     "status": "tool_calls",
@@ -1734,9 +1754,11 @@ class GeminiChartAgent:
         prev_rounds = sess.turn_rounds_used
         prev_turn_model = sess.turn_model
         prev_fallback_from = sess.turn_fallback_from
+        prev_turn_skills = list(sess.turn_skill_ids)
         sess.turn_rounds_used = 0
         sess.turn_model = None
         sess.turn_fallback_from = None
+        sess.turn_skill_ids = list(effective_skills)
 
         user_parts: list[types.Part] = []
         if snapshot_base64:
@@ -1756,11 +1778,12 @@ class GeminiChartAgent:
                 active_skill_ids=effective_skills,
                 on_status=on_status,
             )
-        except Exception:
+        except BaseException:
             del sess.contents[prev_len:]
             sess.turn_rounds_used = prev_rounds
             sess.turn_model = prev_turn_model
             sess.turn_fallback_from = prev_fallback_from
+            sess.turn_skill_ids = prev_turn_skills
             raise
 
     async def submit_tool_results(
@@ -1788,8 +1811,10 @@ class GeminiChartAgent:
         if chosen_thinking not in THINKING_LEVELS:
             chosen_thinking = "XHIGH"
 
-        effective_skills = list(
-            active_skill_ids if active_skill_ids is not None else settings.get("active_skill_ids", [])
+        effective_skills = (
+            list(sess.turn_skill_ids)
+            if sess.turn_skill_ids
+            else list(active_skill_ids if active_skill_ids is not None else settings.get("active_skill_ids", []))
         )
 
         sess.active_symbol = str(chart_context.get("symbol") or sess.active_symbol)
@@ -1797,14 +1822,19 @@ class GeminiChartAgent:
 
         prev_len = len(sess.contents)
         prev_pending = list(sess.pending_backend_parts)
+        prev_pending_calls = list(sess.last_pending_calls)
+        prev_pending_map = dict(sess.pending_call_id_map)
         prev_rounds = sess.turn_rounds_used
         prev_turn_model = sess.turn_model
         prev_fallback_from = sess.turn_fallback_from
 
         parts: list[types.Part] = list(sess.pending_backend_parts)
         sess.pending_backend_parts = []
+        sess.last_pending_calls = []
+        sess.pending_call_id_map = {}
         for item in results:
-            fc_id = item.get("id")
+            ui_id = item.get("id")
+            fc_id = prev_pending_map[ui_id] if ui_id in prev_pending_map else ui_id
             name = str(item.get("name") or "")
             payload = dict(item.get("response") or {})
             img_b64 = item.get("image_base64")
@@ -1836,9 +1866,11 @@ class GeminiChartAgent:
                 active_skill_ids=effective_skills,
                 on_status=on_status,
             )
-        except Exception:
+        except BaseException:
             del sess.contents[prev_len:]
             sess.pending_backend_parts = prev_pending
+            sess.last_pending_calls = prev_pending_calls
+            sess.pending_call_id_map = prev_pending_map
             sess.turn_rounds_used = prev_rounds
             sess.turn_model = prev_turn_model
             sess.turn_fallback_from = prev_fallback_from

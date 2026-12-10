@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.gzip import GZipMiddleware
 
 import news_service
 import storage
@@ -36,6 +37,7 @@ class ClientSubscription:
     replay_active: bool = False
     watchlist_active: bool = True
     tab_visible: bool = True
+    last_watchlist_text: str | None = None
 
 
 class LiveHub:
@@ -104,6 +106,7 @@ class LiveHub:
             if watchlist_active is not None:
                 next_wl = bool(watchlist_active)
                 if next_wl and not sub.watchlist_active:
+                    sub.last_watchlist_text = None
                     should_wake = True
                 sub.watchlist_active = next_wl
             if tab_visible is not None:
@@ -144,6 +147,7 @@ class LiveHub:
                 need_watchlist = any(sub.watchlist_active for _, sub in clients_snapshot)
                 watchlist_symbols = storage.get_watchlist() if need_watchlist else []
 
+                watchlist_partial = False
                 try:
                     snapshot = await bridge.run(
                         bridge.poll_active_snapshot_sync,
@@ -187,25 +191,40 @@ class LiveHub:
                     chart_updates = {}
                     watchlist_items = []
 
+                status_text = json.dumps(
+                    {"type": "status", "data": status_payload},
+                    separators=(",", ":"),
+                )
+                watchlist_text = (
+                    json.dumps(
+                        {"type": "watchlist_update", "items": watchlist_items},
+                        separators=(",", ":"),
+                    )
+                    if need_watchlist and not watchlist_partial
+                    else None
+                )
+                chart_texts: dict[tuple[str, str], str] = {}
+
                 dead_ids: list[int] = []
                 for cid, sub in clients_snapshot:
                     try:
-                        await sub.websocket.send_json({
-                            "type": "status",
-                            "data": status_payload,
-                        })
+                        await sub.websocket.send_text(status_text)
                         if not sub.replay_active:
-                            chart_msg = chart_updates.get((sub.symbol, sub.tf))
+                            key = (sub.symbol, sub.tf)
+                            chart_msg = chart_updates.get(key)
                             if chart_msg is not None:
-                                await sub.websocket.send_json({
-                                    "type": "bar_update",
-                                    **chart_msg,
-                                })
-                        if sub.watchlist_active and not watchlist_partial:
-                            await sub.websocket.send_json({
-                                "type": "watchlist_update",
-                                "items": watchlist_items,
-                            })
+                                ctext = chart_texts.get(key)
+                                if ctext is None:
+                                    ctext = json.dumps(
+                                        {"type": "bar_update", **chart_msg},
+                                        separators=(",", ":"),
+                                    )
+                                    chart_texts[key] = ctext
+                                await sub.websocket.send_text(ctext)
+                        if sub.watchlist_active and watchlist_text is not None:
+                            if watchlist_text != sub.last_watchlist_text:
+                                await sub.websocket.send_text(watchlist_text)
+                                sub.last_watchlist_text = watchlist_text
                     except Exception:
                         dead_ids.append(cid)
 
@@ -245,7 +264,25 @@ async def lifespan(_app: FastAPI):
         await bridge.run(bridge.shutdown_sync)
 
 
+class _SelectiveGZipMiddleware:
+    """Compress JSON/static payloads while leaving NDJSON streams uncompressed."""
+
+    def __init__(self, app, minimum_size: int = 1024, compresslevel: int = 5) -> None:
+        self.app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "")
+            if path not in ("/api/ai/chat", "/api/ai/tool-results"):
+                await self.gzip_app(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(title="RawCharting Local Bridge", lifespan=lifespan)
+
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024, compresslevel=5)
 
 _backend_port = int(cfg.get("backend_port") or 8765)
 _frontend_port = int(cfg.get("frontend_port") or 5173)
@@ -924,10 +961,18 @@ async def apply_update_and_restart():
 
 # ---------------- Production Static Frontend (when frontend/dist exists) ----------------
 
+class _CachedStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope) -> Response:
+        resp = await super().get_response(path, scope)
+        if resp.status_code == 200:
+            resp.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        return resp
+
+
 DIST_DIR = ROOT_DIR / "frontend" / "dist"
 DIST_ASSETS_DIR = DIST_DIR / "assets"
 if DIST_ASSETS_DIR.is_dir():
-    app.mount("/assets", StaticFiles(directory=str(DIST_ASSETS_DIR)), name="frontend-assets")
+    app.mount("/assets", _CachedStaticFiles(directory=str(DIST_ASSETS_DIR)), name="frontend-assets")
 
 
 @app.get("/{full_path:path}", include_in_schema=False)

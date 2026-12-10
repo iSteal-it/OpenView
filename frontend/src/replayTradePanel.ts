@@ -30,6 +30,9 @@ import {
   type ReplayTradeOverlayHandle,
 } from './replayTradeOverlay';
 
+let sharedSpecsPrefetchPromise: Promise<void> | null = null;
+let hasPrefetchedBrokerSpecs = false;
+
 export interface ReplayTradingDeps {
   mode?: 'replay' | 'live';
   idPrefix?: 'rp' | 'ld';
@@ -168,6 +171,33 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
   let sltpTargetValue: string = 'preset';
   let presetSl: number | null = null;
   let presetTp: number | null = null;
+  let lastLedgerListSig = '';
+  let simNotifiedThisStep = false;
+  let suppressSimSync = false;
+
+  dom.tradesList.addEventListener('click', (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-action][data-pos-id]');
+    if (!btn) return;
+    const posId = Number(btn.dataset.posId);
+    if (!Number.isFinite(posId)) return;
+    const action = btn.dataset.action;
+    if (action === 'edit') {
+      openSltpForTarget(String(posId), 'sl');
+      return;
+    }
+    if (action === 'close') {
+      const pos = simulator.getSnapshot().openPositions.find((p) => p.id === posId);
+      if (!pos) return;
+      const q = resolveCurrentQuotes(pos.symbol, pos.digits);
+      simulator.closePosition(pos.id, {
+        reason: 'Manual',
+        currentBid: q?.bid,
+        askOverride: q?.askOverride ?? null,
+        closeTime: q?.time,
+        lookupRate,
+      });
+    }
+  });
 
   dom.lotsInput.value = simulator.getConfig().defaultLots.toFixed(2);
 
@@ -199,17 +229,31 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
       });
   }
 
-  function prefetchAllBrokerSpecs() {
-    void api
-      .getSymbolSpecs()
-      .then((res) => {
-        setBrokerSymbolSpecs(res.specs);
-        for (const sym of Object.keys(res.specs ?? {})) {
-          fetchedSpecSymbols.add(normalizeBrokerSymbol(sym));
-        }
+  function prefetchAllBrokerSpecs(force = false) {
+    if (!force && hasPrefetchedBrokerSpecs) return;
+    if (force) {
+      hasPrefetchedBrokerSpecs = false;
+      sharedSpecsPrefetchPromise = null;
+    }
+    if (!sharedSpecsPrefetchPromise) {
+      sharedSpecsPrefetchPromise = api
+        .getSymbolSpecs()
+        .then((res) => {
+          hasPrefetchedBrokerSpecs = true;
+          setBrokerSymbolSpecs(res.specs);
+          for (const sym of Object.keys(res.specs ?? {})) {
+            fetchedSpecSymbols.add(normalizeBrokerSymbol(sym));
+          }
+        })
+        .catch(() => {
+          sharedSpecsPrefetchPromise = null;
+        });
+    }
+    void sharedSpecsPrefetchPromise.then(() => {
+      if (hasPrefetchedBrokerSpecs && (isVisibleFn() || simulator.getSnapshot().openPositions.length > 0)) {
         syncUI();
-      })
-      .catch(() => null);
+      }
+    });
   }
 
   function ensureSymbolSpecLoaded(symbol: string) {
@@ -230,8 +274,6 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
         pendingSpecSymbols.delete(clean);
       });
   }
-
-  prefetchAllBrokerSpecs();
 
   function resolveCurrentBar(): OHLCV | null {
     const market = deps.getMarket();
@@ -770,10 +812,11 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
     dom.tabHistory.classList.toggle('active', activeLedgerTab === 'history');
     dom.closeAllBtn.classList.toggle('hidden', snap.openPositions.length === 0);
 
-    dom.tradesList.innerHTML = '';
-
     if (activeLedgerTab === 'open') {
       if (snap.openPositions.length === 0) {
+        const emptySig = `open:empty:${mode}`;
+        if (lastLedgerListSig === emptySig) return;
+        lastLedgerListSig = emptySig;
         const emptyHint =
           mode === 'live'
             ? 'No open positions. Click BUY or SELL on the Quick Order widget to open a live demo trade.'
@@ -781,6 +824,14 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
         dom.tradesList.innerHTML = `<div class="rp-trades-empty">${emptyHint}</div>`;
         return;
       }
+      let openSig = 'open:';
+      for (const pos of snap.openPositions) {
+        openSig += `${pos.id}:${pos.currentPrice}:${pos.netPnlUsd}:${pos.sl ?? ''}:${pos.tp ?? ''}:${pos.swapUsd}:${pos.marginUsd};`;
+      }
+      if (lastLedgerListSig === openSig) return;
+      lastLedgerListSig = openSig;
+
+      const frag = document.createDocumentFragment();
       for (const pos of snap.openPositions) {
         const card = document.createElement('div');
         card.className = 'rp-trade-card';
@@ -802,33 +853,31 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
           </div>
           <div class="rp-tc-right">
             <span class="rp-tc-pnl ${pnlClass}">${formatUsdSigned(pos.netPnlUsd)}</span>
-            <button class="rp-btn" type="button" data-action="edit">SL/TP</button>
-            <button class="rp-btn rp-danger-outline" type="button" data-action="close">Close</button>
+            <button class="rp-btn" type="button" data-action="edit" data-pos-id="${pos.id}">SL/TP</button>
+            <button class="rp-btn rp-danger-outline" type="button" data-action="close" data-pos-id="${pos.id}">Close</button>
           </div>
         `;
-        card.querySelector('[data-action="edit"]')?.addEventListener('click', () => {
-          openSltpForTarget(String(pos.id), 'sl');
-        });
-        card.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-          const q = resolveCurrentQuotes(pos.symbol, pos.digits);
-          simulator.closePosition(pos.id, {
-            reason: 'Manual',
-            currentBid: q?.bid,
-            askOverride: q?.askOverride ?? null,
-            closeTime: q?.time,
-            lookupRate,
-          });
-        });
-        dom.tradesList.appendChild(card);
+        frag.appendChild(card);
       }
+      dom.tradesList.replaceChildren(frag);
       return;
     }
 
     if (snap.closedTrades.length === 0) {
+      const emptySig = 'history:empty';
+      if (lastLedgerListSig === emptySig) return;
+      lastLedgerListSig = emptySig;
       dom.tradesList.innerHTML = '<div class="rp-trades-empty">No closed trades yet. Completed trades (TP, SL, Stop-Out, Manual) appear here.</div>';
       return;
     }
 
+    const firstClosed = snap.closedTrades[0];
+    const lastClosed = snap.closedTrades[snap.closedTrades.length - 1];
+    const histSig = `history:${snap.closedTrades.length}:${firstClosed?.id ?? ''}:${lastClosed?.id ?? ''}:${deps.formatTime(firstClosed?.closeTime ?? 0)}`;
+    if (lastLedgerListSig === histSig) return;
+    lastLedgerListSig = histSig;
+
+    const frag = document.createDocumentFragment();
     for (const tr of snap.closedTrades) {
       const card = document.createElement('div');
       card.className = 'rp-trade-card';
@@ -851,15 +900,19 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
           <span class="rp-tc-pnl ${pnlClass}">${formatUsdSigned(tr.netPnlUsd)}</span>
         </div>
       `;
-      dom.tradesList.appendChild(card);
+      frag.appendChild(card);
     }
+    dom.tradesList.replaceChildren(frag);
   }
 
   function syncUI() {
     const market = deps.getMarket();
-    ensureSymbolSpecLoaded(market.symbol);
     const snap = simulator.getSnapshot();
     const visible = isVisibleFn();
+    if (visible || snap.openPositions.length > 0) {
+      prefetchAllBrokerSpecs();
+      ensureSymbolSpecLoaded(market.symbol);
+    }
     const ready = mode === 'live' ? (visible && (deps.isTradingReady?.() ?? true)) : deps.chart.replay.state.active;
     const quotes = resolveCurrentQuotes();
     const liveTick = mode === 'live' ? (deps.getLiveTick?.(market.symbol) ?? null) : null;
@@ -936,7 +989,10 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
             : 'neutral';
       showAppToast(ev.message, tone, 2200);
     }
-    syncUI();
+    simNotifiedThisStep = true;
+    if (!suppressSimSync) {
+      syncUI();
+    }
   });
 
   // Button bindings
@@ -1190,6 +1246,7 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
         lastKnownBars.set(clean, bar);
         if (!isVisibleFn()) return;
         const liveTick = deps.getLiveTick?.(market.symbol) ?? null;
+        simNotifiedThisStep = false;
         simulator.processMarketBar(bar, {
           symbol: market.symbol,
           digits: market.digits,
@@ -1200,7 +1257,9 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
           askOverride: liveTick && liveTick.ask >= bar.close ? liveTick.ask : null,
           lookupRate,
         });
-        syncUI();
+        if (!simNotifiedThisStep) {
+          syncUI();
+        }
         return;
       }
       lastKnownBars.set(clean, bar);
@@ -1233,6 +1292,7 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
           close: tick.bid,
         });
       }
+      simNotifiedThisStep = false;
       simulator.processMarketBar(synthBar, {
         symbol: market.symbol,
         digits: market.digits,
@@ -1243,7 +1303,9 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
         askOverride: tick.ask >= tick.bid ? tick.ask : null,
         lookupRate,
       });
-      syncUI();
+      if (!simNotifiedThisStep) {
+        syncUI();
+      }
     },
     onWatchlistUpdate: (items: WatchlistTick[]) => {
       if (mode !== 'live' || !isVisibleFn()) return;
@@ -1256,28 +1318,33 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
       if (openByOtherSymbol.size === 0) return;
       const nowMs = clockCorrection.now();
       let updatedAny = false;
-      for (const item of items) {
-        if (typeof item.price !== 'number' || !(item.price > 0)) continue;
-        const clean = normalizeBrokerSymbol(item.symbol);
-        if (!openByOtherSymbol.has(clean)) continue;
-        const bar: OHLCV = {
-          time: nowMs,
-          open: item.price,
-          high: item.price,
-          low: item.price,
-          close: item.price,
-        };
-        lastKnownBars.set(clean, bar);
-        simulator.processMarketBar(bar, {
-          symbol: item.symbol,
-          digits: item.digits,
-          isBarStep: false,
-          isLiveStream: true,
-          skipGapCheck: true,
-          skipOlderThanOpen: true,
-          lookupRate,
-        });
-        updatedAny = true;
+      suppressSimSync = true;
+      try {
+        for (const item of items) {
+          if (typeof item.price !== 'number' || !(item.price > 0)) continue;
+          const clean = normalizeBrokerSymbol(item.symbol);
+          if (!openByOtherSymbol.has(clean)) continue;
+          const bar: OHLCV = {
+            time: nowMs,
+            open: item.price,
+            high: item.price,
+            low: item.price,
+            close: item.price,
+          };
+          lastKnownBars.set(clean, bar);
+          simulator.processMarketBar(bar, {
+            symbol: item.symbol,
+            digits: item.digits,
+            isBarStep: false,
+            isLiveStream: true,
+            skipGapCheck: true,
+            skipOlderThanOpen: true,
+            lookupRate,
+          });
+          updatedAny = true;
+        }
+      } finally {
+        suppressSimSync = false;
       }
       if (updatedAny) {
         syncUI();
@@ -1294,6 +1361,7 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
         }
       }
       const bar = resolveCurrentBar();
+      simNotifiedThisStep = false;
       if (bar) {
         simulator.processMarketBar(bar, {
           symbol: market.symbol,
@@ -1302,12 +1370,15 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
           lookupRate,
         });
       }
-      syncUI();
+      if (!simNotifiedThisStep) {
+        syncUI();
+      }
     },
     onReplayTick: () => {
       if (mode !== 'replay') return;
       const market = deps.getMarket();
       const bar = resolveCurrentBar();
+      simNotifiedThisStep = false;
       if (bar) {
         simulator.processMarketBar(bar, {
           symbol: market.symbol,
@@ -1316,12 +1387,15 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
           lookupRate,
         });
       }
-      syncUI();
+      if (!simNotifiedThisStep) {
+        syncUI();
+      }
     },
     onReplayStep: () => {
       if (mode !== 'replay') return;
       const market = deps.getMarket();
       const bar = resolveCurrentBar();
+      simNotifiedThisStep = false;
       if (bar) {
         simulator.processMarketBar(bar, {
           symbol: market.symbol,
@@ -1330,7 +1404,9 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
           lookupRate,
         });
       }
-      syncUI();
+      if (!simNotifiedThisStep) {
+        syncUI();
+      }
     },
     onReplayEnd: () => {
       if (mode !== 'replay') return;
@@ -1344,10 +1420,15 @@ export function createReplayTradingController(deps: ReplayTradingDeps): ReplayTr
       pendingSpecSymbols.clear();
       cachedCrossRates.clear();
       pendingRateFetches.clear();
-      prefetchAllBrokerSpecs();
-      const market = deps.getMarket();
-      if (market.symbol) {
-        ensureSymbolSpecLoaded(market.symbol);
+      if (isVisibleFn() || simulator.getSnapshot().openPositions.length > 0) {
+        prefetchAllBrokerSpecs(true);
+        const market = deps.getMarket();
+        if (market.symbol) {
+          ensureSymbolSpecLoaded(market.symbol);
+        }
+      } else {
+        hasPrefetchedBrokerSpecs = false;
+        sharedSpecsPrefetchPromise = null;
       }
       syncUI();
     },
