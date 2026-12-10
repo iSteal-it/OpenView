@@ -1046,6 +1046,12 @@ export function createChartNoteOverlay(deps: ChartNoteOverlayDeps): ChartNoteOve
     setVisible,
     isVisible: () => cardsVisible,
     clearAll: () => {
+      for (const rt of runtimes.values()) {
+        if (rt.isEditing) {
+          rt.exitEdit();
+        }
+      }
+      flushAllLinkedNoteSyncs();
       clearAllInternal();
       flushCardsChangedNow();
     },

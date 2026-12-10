@@ -1674,15 +1674,36 @@ async function bootstrap() {
   });
 
   function clearAllDrawings(feedbackBtn: HTMLButtonElement) {
-    if (chart.drawings.all().length === 0) {
-      showAppToast('No drawings to clear');
+    if (restoringDrawings || restoringChartNotes) {
+      showAppToast('Still loading symbol data — try again in a moment');
       return;
     }
-    chart.drawings.clear();
+    const targetSym = stripProviderPrefix(chart.market.symbol || activeSymbol);
+    const hasDrawings = chart.drawings.all().length > 0;
+    const hasChartNotes = (chartNoteOverlay?.getCards().length ?? 0) > 0;
+    if (!hasDrawings && !hasChartNotes) {
+      showAppToast('No drawings or chart notes to clear');
+      return;
+    }
+    if (hasDrawings) {
+      chart.drawings.clear();
+      flushDrawingsSave(targetSym);
+    }
+    if (hasChartNotes && chartNoteOverlay) {
+      chartNoteOverlay.clearAll();
+      flushChartNotesSave(targetSym);
+    }
     syncDrawingHistoryButtons();
-    flushDrawingsSave();
+    chartNoteOverlay?.setVisible(!drawingsHidden);
     flashButtonConfirm(feedbackBtn);
-    showAppToast('All drawings cleared', 'warn');
+    showAppToast(
+      hasDrawings && hasChartNotes
+        ? 'All drawings and chart notes cleared'
+        : hasDrawings
+          ? 'All drawings cleared'
+          : 'All chart notes cleared',
+      'warn',
+    );
   }
 
   el.clearDrawingsBtn.addEventListener('click', () => {
@@ -1705,8 +1726,8 @@ async function bootstrap() {
     btn.id = 'dtb-delete-all-btn';
     btn.type = 'button';
     btn.className = 'vela-dtb-btn vela-custom-clear-btn';
-    btn.title = 'Delete all drawings';
-    btn.setAttribute('aria-label', 'Delete all drawings');
+    btn.title = 'Delete all drawings & chart notes';
+    btn.setAttribute('aria-label', 'Delete all drawings and chart notes');
     btn.innerHTML = `<span class="vela-dtb-hit"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg></span>`;
     btn.addEventListener('click', () => {
       clearAllDrawings(btn);
