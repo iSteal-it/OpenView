@@ -170,6 +170,35 @@ export interface SavedIndicator {
   updated_at?: number;
 }
 
+export interface SavedNote {
+  id: string;
+  title: string;
+  content_html: string;
+  todos_total?: number;
+  todos_done?: number;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface SavedNoteSnapshot {
+  filename: string;
+  url: string;
+  bytes: number;
+}
+
+export interface ChartNoteCardRecord {
+  id: string;
+  paneId: string;
+  time: number;
+  price: number;
+  w: number;
+  h: number;
+  noteId: string;
+  title: string;
+  contentHtml: string;
+  toolbarCollapsed?: boolean;
+}
+
 export interface NativeIndicatorPref {
   type: string;
   inputs?: Record<string, number | string | boolean>;
@@ -658,6 +687,58 @@ export const api = {
     jsonFetch<{ deleted: boolean; id: string }>(
       `/api/storage/indicators/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
+    ),
+
+  getNotes: () => jsonFetch<{ notes: SavedNote[] }>('/api/storage/notes', { cache: 'no-store' }),
+
+  saveNote: (
+    payload: {
+      id?: string;
+      title: string;
+      content_html: string;
+      todos_total?: number;
+      todos_done?: number;
+    },
+    keepalive = false,
+  ) =>
+    jsonFetch<SavedNote>('/api/storage/notes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      keepalive,
+    }),
+
+  deleteNote: (id: string) =>
+    jsonFetch<{ deleted: boolean; id: string }>(
+      `/api/storage/notes/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  uploadNoteSnapshot: (imageDataUrl: string) =>
+    jsonFetch<SavedNoteSnapshot>('/api/storage/notes/snapshots', {
+      method: 'POST',
+      body: JSON.stringify({ image_data_url: imageDataUrl }),
+    }),
+
+  deleteNoteSnapshot: (filename: string) =>
+    jsonFetch<{ deleted: boolean; filename: string }>(
+      `/api/storage/notes/snapshots/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' },
+    ),
+
+  getChartNotes: (symbol: string) =>
+    jsonFetch<{ symbol: string; cards: ChartNoteCardRecord[]; updated_at?: number }>(
+      `/api/storage/chart-notes?symbol=${encodeURIComponent(symbol)}`,
+      { cache: 'no-store' },
+    ),
+
+  saveChartNotes: (symbol: string, cards: ChartNoteCardRecord[], keepalive = false) =>
+    jsonFetch<{ symbol: string; cards: ChartNoteCardRecord[]; updated_at?: number }>(
+      `/api/storage/chart-notes?symbol=${encodeURIComponent(symbol)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ cards }),
+        keepalive,
+      },
     ),
 
   getAISettings: () => jsonFetch<AISettings>('/api/ai/settings'),

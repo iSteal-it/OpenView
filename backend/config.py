@@ -13,6 +13,10 @@ INDICATORS_DIR = DATA_DIR / "indicators"
 INDICATORS_INDEX_FILE = INDICATORS_DIR / "index.json"
 SKILLS_DIR = DATA_DIR / "skills"
 SKILLS_INDEX_FILE = SKILLS_DIR / "index.json"
+NOTES_DIR = DATA_DIR / "notes"
+NOTES_INDEX_FILE = NOTES_DIR / "index.json"
+NOTES_SNAPSHOTS_DIR = NOTES_DIR / "snapshots"
+NOTES_CHART_CARDS_DIR = NOTES_DIR / "chart_cards"
 UPDATES_DIR = DATA_DIR / "updates"
 PREFERENCES_FILE = DATA_DIR / "preferences.json"
 WATCHLIST_FILE = DATA_DIR / "watchlist.json"
@@ -63,4 +67,7 @@ def ensure_data_dirs() -> None:
     DRAWINGS_DIR.mkdir(parents=True, exist_ok=True)
     INDICATORS_DIR.mkdir(parents=True, exist_ok=True)
     SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+    NOTES_DIR.mkdir(parents=True, exist_ok=True)
+    NOTES_SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    NOTES_CHART_CARDS_DIR.mkdir(parents=True, exist_ok=True)
     UPDATES_DIR.mkdir(parents=True, exist_ok=True)

@@ -221,7 +221,7 @@ def _is_protected_rel_path(rel_parts: tuple[str, ...]) -> bool:
     if not rel_parts:
         return True
     first = rel_parts[0].lower()
-    if first in PROTECTED_TOP_NAMES:
+    if first in PROTECTED_TOP_NAMES or first.startswith(".env"):
         return True
     if first == "backend" and len(rel_parts) >= 2 and rel_parts[1].lower() in {".venv", "__pycache__"}:
         return True

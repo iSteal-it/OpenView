@@ -683,6 +683,195 @@
               <button id="retry-connect-btn" class="tb-btn">Retry</button>
             </div>
 
+            <!-- Floating Movable & Resizable Notes Toolbox -->
+            <section id="notes-panel" class="notes-panel notes-toolbox hidden" role="dialog" aria-label="Notes Toolbox">
+              <div id="notes-drag-header" class="notes-header" title="Drag to move · Double-click to reset position">
+                <div class="notes-title-wrap">
+                  <span class="rp-drag-handle notes-drag-grip" aria-hidden="true">
+                    <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                      <circle cx="2.5" cy="2.5" r="1.2"></circle>
+                      <circle cx="7.5" cy="2.5" r="1.2"></circle>
+                      <circle cx="2.5" cy="7" r="1.2"></circle>
+                      <circle cx="7.5" cy="7" r="1.2"></circle>
+                      <circle cx="2.5" cy="11.5" r="1.2"></circle>
+                      <circle cx="7.5" cy="11.5" r="1.2"></circle>
+                    </svg>
+                  </span>
+                  <svg class="notes-hdr-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M15.5 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L15.5 3Z"></path>
+                    <path d="M14 3v5h5"></path>
+                    <path d="M8 13h8"></path>
+                    <path d="M8 17h5"></path>
+                  </svg>
+                  <span class="notes-title">Notes</span>
+                  <span id="notes-count-badge" class="notes-count-badge">0</span>
+                </div>
+                <div class="notes-header-actions">
+                  <button id="notes-list-toggle-btn" type="button" class="ai-hdr-btn" title="Show or hide saved notes list" aria-expanded="true">List ▾</button>
+                  <button id="notes-new-btn" type="button" class="ai-hdr-btn notes-new-hdr-btn" title="New Note">+ New</button>
+                  <button id="notes-collapse-btn" type="button" class="ai-hdr-btn" title="Collapse or expand toolbox" aria-expanded="true">−</button>
+                  <button id="notes-close-btn" type="button" class="ai-hdr-btn" title="Close Notes Toolbox">×</button>
+                </div>
+              </div>
+
+              <div id="notes-body" class="notes-toolbox-body">
+                <div id="notes-drop-banner" class="notes-drop-banner hidden" role="status">
+                  <span class="notes-drop-banner-text">Click anywhere on chart to drop note card · Esc to cancel</span>
+                  <button id="notes-drop-cancel-btn" type="button" class="notes-action-btn">Cancel</button>
+                </div>
+
+                <div id="notes-list-drawer" class="notes-list-drawer">
+                  <div class="notes-search-wrap">
+                    <input
+                      id="notes-search-input"
+                      type="text"
+                      placeholder="Filter notes... (drag a note onto chart)"
+                      autocomplete="off"
+                      aria-label="Filter saved notes"
+                    />
+                  </div>
+                  <div id="notes-list" class="notes-list" role="listbox" aria-label="Saved notes"></div>
+                </div>
+
+                <div class="notes-editor-shell" data-no-drag="true">
+                  <div class="notes-title-row">
+                    <input
+                      id="notes-title-input"
+                      type="text"
+                      placeholder="Note title..."
+                      maxlength="160"
+                      autocomplete="off"
+                      aria-label="Note title"
+                    />
+                  </div>
+
+                  <div class="notes-meta-bar">
+                    <div class="notes-status-wrap">
+                      <span id="notes-status-text" class="notes-status-text">New note</span>
+                      <span id="notes-todo-summary" class="notes-todo-summary hidden"></span>
+                    </div>
+                    <div class="notes-meta-actions">
+                      <button
+                        id="notes-drop-btn"
+                        type="button"
+                        class="notes-action-btn notes-drop-btn"
+                        title="Click to place on chart, or drag & drop directly onto chart"
+                      >
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M12 17v5"></path>
+                          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+                        </svg>
+                        <span>Pin</span>
+                      </button>
+                      <button id="notes-save-btn" type="button" class="notes-action-btn primary" title="Save Note (Ctrl+S)">Save</button>
+                      <button id="notes-delete-btn" type="button" class="notes-action-btn danger" title="Delete Note">Delete</button>
+                    </div>
+                  </div>
+
+                  <div id="notes-delete-confirm" class="notes-delete-confirm hidden" role="alert">
+                    <span id="notes-delete-confirm-text" class="notes-delete-confirm-text">Delete this note?</span>
+                    <div class="notes-delete-confirm-actions">
+                      <button id="notes-delete-confirm-yes" type="button" class="notes-action-btn danger-solid">Delete</button>
+                      <button id="notes-delete-confirm-no" type="button" class="notes-action-btn">Cancel</button>
+                    </div>
+                  </div>
+
+                  <div id="notes-toolbar" class="notes-toolbar" role="toolbar" aria-label="Text formatting">
+                    <button type="button" class="notes-tb-btn" data-fmt="h1" title="Heading 1">H1</button>
+                    <button type="button" class="notes-tb-btn" data-fmt="h2" title="Heading 2">H2</button>
+                    <button type="button" class="notes-tb-btn" data-fmt="p" title="Normal Text">P</button>
+                    <span class="notes-tb-sep" aria-hidden="true"></span>
+                    <button type="button" class="notes-tb-btn notes-tb-b" data-fmt="bold" title="Bold (Ctrl+B)">B</button>
+                    <button type="button" class="notes-tb-btn notes-tb-i" data-fmt="italic" title="Italic (Ctrl+I)">I</button>
+                    <button type="button" class="notes-tb-btn notes-tb-u" data-fmt="underline" title="Underline (Ctrl+U)">U</button>
+                    <button type="button" class="notes-tb-btn notes-tb-s" data-fmt="strike" title="Strikethrough">S</button>
+                    <button type="button" class="notes-tb-btn notes-tb-code" data-fmt="code" title="Inline Code">&lt;/&gt;</button>
+                    <span class="notes-tb-sep" aria-hidden="true"></span>
+                    <button type="button" class="notes-tb-btn notes-tb-hl" data-fmt="highlight" title="Highlight Text">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="m9 11-6 6v3h9l3-3"></path>
+                        <path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"></path>
+                      </svg>
+                    </button>
+                    <div class="notes-color-wrap">
+                      <button id="notes-color-btn" type="button" class="notes-tb-btn notes-tb-color" title="Text Color" aria-haspopup="true" aria-expanded="false">
+                        <span class="notes-color-glyph">A</span>
+                        <span id="notes-color-bar" class="notes-color-bar"></span>
+                      </button>
+                      <div id="notes-color-pop" class="notes-color-pop hidden" role="menu" aria-label="Text Color">
+                        <button type="button" class="notes-swatch" data-color="default" title="Default Color"><span class="notes-swatch-dot default"></span></button>
+                        <button type="button" class="notes-swatch" data-color="blue" title="Blue"><span class="notes-swatch-dot blue"></span></button>
+                        <button type="button" class="notes-swatch" data-color="green" title="Green"><span class="notes-swatch-dot green"></span></button>
+                        <button type="button" class="notes-swatch" data-color="red" title="Red"><span class="notes-swatch-dot red"></span></button>
+                        <button type="button" class="notes-swatch" data-color="amber" title="Amber"><span class="notes-swatch-dot amber"></span></button>
+                      </div>
+                    </div>
+                    <span class="notes-tb-sep" aria-hidden="true"></span>
+                    <button type="button" class="notes-tb-btn" data-fmt="ul" title="Bullet List">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="9" y1="6" x2="20" y2="6"></line>
+                        <line x1="9" y1="12" x2="20" y2="12"></line>
+                        <line x1="9" y1="18" x2="20" y2="18"></line>
+                        <circle cx="4.5" cy="6" r="1.2" fill="currentColor"></circle>
+                        <circle cx="4.5" cy="12" r="1.2" fill="currentColor"></circle>
+                        <circle cx="4.5" cy="18" r="1.2" fill="currentColor"></circle>
+                      </svg>
+                    </button>
+                    <button type="button" class="notes-tb-btn" data-fmt="ol" title="Numbered List">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="10" y1="6" x2="21" y2="6"></line>
+                        <line x1="10" y1="12" x2="21" y2="12"></line>
+                        <line x1="10" y1="18" x2="21" y2="18"></line>
+                        <path d="M4 6h1v4"></path>
+                        <path d="M4 10h2"></path>
+                        <path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1"></path>
+                      </svg>
+                    </button>
+                    <button type="button" class="notes-tb-btn" data-fmt="quote" title="Quote Block">❝</button>
+                    <button type="button" class="notes-tb-btn" data-fmt="hr" title="Insert Divider">—</button>
+                    <button type="button" class="notes-tb-btn" data-fmt="clear" title="Clear Formatting">Tx</button>
+                    <span class="notes-tb-sep" aria-hidden="true"></span>
+                    <button id="notes-todo-btn" type="button" class="notes-tb-btn notes-tb-todo" data-fmt="todo" title="Insert or Toggle To-Do Checklist (Ctrl+Shift+L)">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="3" y="5" width="14" height="14" rx="3"></rect>
+                        <path d="m7 12 2.5 2.5L14 9.5"></path>
+                      </svg>
+                      <span>To-Do</span>
+                    </button>
+                    <button id="notes-snapshot-btn" type="button" class="notes-tb-btn notes-tb-cam" title="Take Snapshot of Current Chart &amp; Append to Note" aria-label="Take Chart Snapshot">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"></path>
+                        <circle cx="12" cy="13" r="3"></circle>
+                      </svg>
+                    </button>
+                  </div>
+
+                  <div class="notes-editor-wrap">
+                    <div
+                      id="notes-editor"
+                      class="notes-editor is-empty"
+                      contenteditable="true"
+                      role="textbox"
+                      aria-multiline="true"
+                      aria-label="Note content"
+                      data-placeholder="Write a note, format text, or click To-Do to create a checklist..."
+                    ></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="notes-resize-handle notes-resize-w" data-resize="w" data-no-drag="true" title="Drag to resize · Double-click to reset"></div>
+              <div class="notes-resize-handle notes-resize-e" data-resize="e" data-no-drag="true" title="Drag to resize · Double-click to reset"></div>
+              <div class="notes-resize-handle notes-resize-s" data-resize="s" data-no-drag="true" title="Drag to resize · Double-click to reset"></div>
+              <div class="notes-resize-handle notes-resize-sw" data-resize="sw" data-no-drag="true" title="Drag to resize · Double-click to reset"></div>
+              <div class="notes-resize-handle notes-resize-se" data-resize="se" data-no-drag="true" title="Drag to resize · Double-click to reset"></div>
+            </section>
+
+            <!-- Drag-and-drop note overlay indicator -->
+            <div id="chart-note-drop-hint" class="chart-note-drop-hint hidden" aria-hidden="true">
+              Release to drop note on chart
+            </div>
+
             <!-- Action Toast Feedback -->
             <div id="app-toast" class="app-toast hidden" role="status" aria-live="polite"></div>
           </div>
@@ -951,6 +1140,24 @@
           >
             <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <path d="M12 2c.7 5.2 4.8 9.3 10 10-5.2.7-9.3 4.8-10 10-.7-5.2-4.8-9.3-10-10 5.2-.7 9.3-4.8 10-10Z"></path>
+            </svg>
+          </button>
+
+          <button
+            id="rail-notes-btn"
+            type="button"
+            class="right-rail-btn right-rail-notes"
+            data-panel="notes"
+            data-tooltip="Notes"
+            title="Notes"
+            aria-label="Notes"
+            aria-pressed="false"
+          >
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.5 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L15.5 3Z"></path>
+              <path d="M14 3v5h5"></path>
+              <path d="M8 13h8"></path>
+              <path d="M8 17h5"></path>
             </svg>
           </button>
 

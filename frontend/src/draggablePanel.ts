@@ -13,6 +13,8 @@ export interface DraggablePanelOptions {
 
 export interface DraggablePanelHandle {
   syncPosition: () => void;
+  setPosition: (left: number, top: number, opts?: { persist?: boolean }) => void;
+  setSyncSuspended: (suspended: boolean) => void;
   isMoved: () => boolean;
   reset: (opts?: { silent?: boolean }) => void;
   destroy: () => void;
@@ -129,9 +131,24 @@ export function attachDraggablePanel(opts: DraggablePanelOptions): DraggablePane
     return { left, top };
   }
 
+  let syncSuspended = false;
+
+  function setSyncSuspended(suspended: boolean): void {
+    syncSuspended = suspended;
+  }
+
   function syncPosition(): void {
-    if (!storedPos) return;
+    if (syncSuspended || !storedPos) return;
     applyClampedCoords(storedPos.left, storedPos.top);
+  }
+
+  function setPosition(left: number, top: number, posOpts?: { persist?: boolean }): void {
+    const clamped = applyClampedCoords(left, top);
+    if (!clamped) return;
+    storedPos = clamped;
+    if (posOpts?.persist !== false) {
+      saveStoredPos(opts.storageKey, clamped);
+    }
   }
 
   function reset(resetOpts?: { silent?: boolean }): void {
@@ -284,7 +301,7 @@ export function attachDraggablePanel(opts: DraggablePanelOptions): DraggablePane
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
-      if (storedPos && isVisible(element)) {
+      if (!syncSuspended && storedPos && isVisible(element)) {
         syncPosition();
       }
     });
@@ -297,6 +314,8 @@ export function attachDraggablePanel(opts: DraggablePanelOptions): DraggablePane
 
   return {
     syncPosition,
+    setPosition,
+    setSyncSuspended,
     isMoved: () => element.dataset.moved === 'true',
     reset,
     destroy: () => {

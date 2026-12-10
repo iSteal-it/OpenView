@@ -341,6 +341,22 @@ class IndicatorSaveRequest(BaseModel):
     props: dict[str, Any] = Field(default_factory=dict)
 
 
+class NoteSaveRequest(BaseModel):
+    id: str | None = None
+    title: str = ""
+    content_html: str = ""
+    todos_total: int = 0
+    todos_done: int = 0
+
+
+class NoteSnapshotUploadRequest(BaseModel):
+    image_data_url: str = Field(..., min_length=20, max_length=16_500_000)
+
+
+class ChartNoteCardsSaveRequest(BaseModel):
+    cards: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class AISettingsRequest(BaseModel):
     api_key: str | None = None
     clear_api_key: bool = False
@@ -609,6 +625,77 @@ async def delete_indicator(indicator_id: str):
     if not deleted:
         raise HTTPException(status_code=404, detail="Indicator not found")
     return {"deleted": True, "id": indicator_id}
+
+
+# ---------------- User Notes Endpoints (Local User Storage) ----------------
+
+
+@app.get("/api/storage/notes")
+async def get_notes():
+    return {"notes": storage.list_notes()}
+
+
+@app.post("/api/storage/notes")
+async def save_note(req: NoteSaveRequest):
+    return storage.save_note(
+        title=req.title,
+        content_html=req.content_html,
+        note_id=req.id,
+        todos_total=req.todos_total,
+        todos_done=req.todos_done,
+    )
+
+
+@app.post("/api/storage/notes/snapshots")
+async def upload_note_snapshot(req: NoteSnapshotUploadRequest):
+    try:
+        return storage.save_note_snapshot(req.image_data_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/storage/notes/snapshots/{filename}")
+async def get_note_snapshot(filename: str):
+    path = storage.get_note_snapshot_path(filename)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+    ext = path.suffix.lower()
+    media_type = (
+        "image/jpeg"
+        if ext in (".jpg", ".jpeg")
+        else "image/webp"
+        if ext == ".webp"
+        else "image/png"
+    )
+    return FileResponse(
+        str(path),
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@app.delete("/api/storage/notes/snapshots/{filename}")
+async def delete_note_snapshot(filename: str):
+    deleted = storage.delete_note_snapshot(filename)
+    return {"deleted": deleted, "filename": filename}
+
+
+@app.delete("/api/storage/notes/{note_id}")
+async def delete_note(note_id: str):
+    deleted = storage.delete_note(note_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Note not found")
+    return {"deleted": True, "id": note_id}
+
+
+@app.get("/api/storage/chart-notes")
+async def get_chart_notes(symbol: str = Query(...)):
+    return storage.get_chart_note_cards(symbol)
+
+
+@app.post("/api/storage/chart-notes")
+async def save_chart_notes(req: ChartNoteCardsSaveRequest, symbol: str = Query(...)):
+    return storage.save_chart_note_cards(symbol, req.cards)
 
 
 # ---------------- Gemini AI Assistant Endpoints ----------------

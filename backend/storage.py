@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import copy
 import json
+import math
 import os
 import re
 import threading
@@ -16,6 +18,10 @@ from config import (
     INDICATORS_DIR,
     INDICATORS_INDEX_FILE,
     NEWS_SETTINGS_FILE,
+    NOTES_CHART_CARDS_DIR,
+    NOTES_DIR,
+    NOTES_INDEX_FILE,
+    NOTES_SNAPSHOTS_DIR,
     PREFERENCES_FILE,
     SKILLS_DIR,
     SKILLS_INDEX_FILE,
@@ -800,6 +806,379 @@ def delete_skill(skill_id: str) -> bool:
         active = [x for x in settings.get("active_skill_ids", []) if x != sid]
         save_ai_settings(active_skill_ids=active)
         return deleted
+
+
+MAX_NOTE_TITLE_LEN = 160
+MAX_NOTE_HTML_LEN = 524288
+MAX_SNAPSHOT_BYTES = 12 * 1024 * 1024
+_SNAPSHOT_DATA_URL_RE = re.compile(
+    r"^data:image/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$",
+    re.IGNORECASE,
+)
+_SNAPSHOT_FILENAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}\.(?:png|jpg|jpeg|webp)$")
+_SNAPSHOT_SRC_RE = re.compile(
+    r"/api/storage/notes/snapshots/([A-Za-z0-9_-]{4,64}\.(?:png|jpg|jpeg|webp))"
+)
+
+
+def _extract_snapshot_filenames(html: str) -> set[str]:
+    if not html:
+        return set()
+    return set(_SNAPSHOT_SRC_RE.findall(html))
+
+
+def _is_snapshot_referenced(filename: str, *, ignore_note_id: str = "") -> bool:
+    if not _SNAPSHOT_FILENAME_RE.match(filename):
+        return False
+    token = f"/api/storage/notes/snapshots/{filename}"
+    if NOTES_DIR.is_dir():
+        for path in NOTES_DIR.glob("*.json"):
+            if path.name == "index.json":
+                continue
+            if ignore_note_id and path.stem == ignore_note_id:
+                continue
+            try:
+                if token in path.read_text(encoding="utf-8", errors="ignore"):
+                    return True
+            except OSError:
+                continue
+    if NOTES_CHART_CARDS_DIR.is_dir():
+        for path in NOTES_CHART_CARDS_DIR.glob("*.json"):
+            try:
+                if token in path.read_text(encoding="utf-8", errors="ignore"):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _prune_unused_snapshots(candidates: set[str], *, ignore_note_id: str = "") -> None:
+    remaining = {f for f in candidates if _SNAPSHOT_FILENAME_RE.match(f)}
+    if not remaining:
+        return
+
+    def _scan_dir(directory: Path, skip_stem: str = "", skip_index: bool = False) -> None:
+        if not remaining or not directory.is_dir():
+            return
+        for path in directory.glob("*.json"):
+            if skip_index and path.name == "index.json":
+                continue
+            if skip_stem and path.stem == skip_stem:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            still_unused = {
+                fn for fn in remaining
+                if f"/api/storage/notes/snapshots/{fn}" not in text
+            }
+            remaining.intersection_update(still_unused)
+            if not remaining:
+                return
+
+    _scan_dir(NOTES_DIR, skip_stem=ignore_note_id, skip_index=True)
+    _scan_dir(NOTES_CHART_CARDS_DIR)
+    if not remaining:
+        return
+
+    snap_root = NOTES_SNAPSHOTS_DIR.resolve()
+    for fname in remaining:
+        target = (NOTES_SNAPSHOTS_DIR / fname).resolve()
+        if snap_root in target.parents and target.is_file():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+
+def save_note_snapshot(image_data_url: str) -> dict[str, Any]:
+    """Decode and save a user note chart snapshot PNG/JPEG/WebP under `data/notes/snapshots/`."""
+    raw_url = str(image_data_url or "").strip()
+    match = _SNAPSHOT_DATA_URL_RE.match(raw_url)
+    if not match:
+        raise ValueError("Invalid image data URL; expected PNG, JPEG, or WebP base64 payload")
+    fmt = match.group(1).lower()
+    ext = "jpg" if fmt in ("jpeg", "jpg") else fmt
+    b64_data = re.sub(r"\s+", "", match.group(2))
+    try:
+        img_bytes = base64.b64decode(b64_data, validate=True)
+    except Exception as exc:
+        raise ValueError(f"Invalid base64 image payload: {exc}") from exc
+
+    if not img_bytes or len(img_bytes) > MAX_SNAPSHOT_BYTES:
+        raise ValueError("Snapshot image size out of allowed bounds")
+
+    if ext == "png" and not img_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Invalid PNG signature")
+    if ext == "jpg" and not img_bytes.startswith(b"\xff\xd8\xff"):
+        raise ValueError("Invalid JPEG signature")
+    if ext == "webp" and not (len(img_bytes) >= 12 and img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP"):
+        raise ValueError("Invalid WebP signature")
+
+    with _lock:
+        ensure_data_dirs()
+        snap_id = uuid.uuid4().hex[:16]
+        filename = f"{snap_id}.{ext}"
+        target = NOTES_SNAPSHOTS_DIR / filename
+        tmp_path = NOTES_SNAPSHOTS_DIR / f".{filename}.{os.getpid()}.tmp"
+        try:
+            tmp_path.write_bytes(img_bytes)
+            os.replace(tmp_path, target)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return {
+            "filename": filename,
+            "url": f"/api/storage/notes/snapshots/{filename}",
+            "bytes": len(img_bytes),
+        }
+
+
+def get_note_snapshot_path(filename: str) -> Path | None:
+    clean = str(filename or "").strip()
+    if not _SNAPSHOT_FILENAME_RE.match(clean):
+        return None
+    snap_root = NOTES_SNAPSHOTS_DIR.resolve()
+    candidate = (NOTES_SNAPSHOTS_DIR / clean).resolve()
+    if snap_root not in candidate.parents or not candidate.is_file():
+        return None
+    return candidate
+
+
+def delete_note_snapshot(filename: str) -> bool:
+    clean = str(filename or "").strip()
+    if not _SNAPSHOT_FILENAME_RE.match(clean):
+        return False
+    with _lock:
+        if _is_snapshot_referenced(clean):
+            return False
+        path = get_note_snapshot_path(clean)
+        if not path:
+            return False
+        path.unlink()
+        return True
+
+
+def _read_notes_index() -> list[dict[str, Any]]:
+    data = _read_json(NOTES_INDEX_FILE, {"notes": []})
+    items = data.get("notes", []) if isinstance(data, dict) else []
+    return list(items) if isinstance(items, list) else []
+
+
+def _write_notes_index(items: list[dict[str, Any]]) -> None:
+    _write_json(NOTES_INDEX_FILE, {"notes": items})
+
+
+def _sanitize_note_id(raw_id: str | None) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(raw_id or ""))
+    return cleaned[:48]
+
+
+def _clamp_non_neg_int(val: Any) -> int:
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def list_notes() -> list[dict[str, Any]]:
+    """Load all user-created notes from local user storage (`data/notes/`)."""
+    with _lock:
+        items = _read_notes_index()
+        result: list[dict[str, Any]] = []
+        for meta in items:
+            if not isinstance(meta, dict):
+                continue
+            nid = _sanitize_note_id(meta.get("id"))
+            if not nid:
+                continue
+            note_path = NOTES_DIR / f"{nid}.json"
+            body = _read_json(note_path, {}) if note_path.exists() else {}
+            if not isinstance(body, dict):
+                body = {}
+            title = str(body.get("title", meta.get("title", "")) or "")[:MAX_NOTE_TITLE_LEN]
+            content_html = str(body.get("content_html", "") or "")[:MAX_NOTE_HTML_LEN]
+            todos_total = _clamp_non_neg_int(body.get("todos_total", meta.get("todos_total", 0)))
+            todos_done = min(
+                todos_total,
+                _clamp_non_neg_int(body.get("todos_done", meta.get("todos_done", 0))),
+            )
+            created_at = _clamp_non_neg_int(body.get("created_at", meta.get("created_at", 0)))
+            updated_at = _clamp_non_neg_int(body.get("updated_at", meta.get("updated_at", created_at)))
+            result.append({
+                "id": nid,
+                "title": title,
+                "content_html": content_html,
+                "todos_total": todos_total,
+                "todos_done": todos_done,
+                "created_at": created_at,
+                "updated_at": updated_at,
+            })
+        result.sort(key=lambda n: n.get("updated_at", 0), reverse=True)
+        return result
+
+
+def save_note(
+    title: str,
+    content_html: str,
+    note_id: str | None = None,
+    todos_total: int = 0,
+    todos_done: int = 0,
+) -> dict[str, Any]:
+    """Create or update a user note inside local user storage (`data/notes/`)."""
+    with _lock:
+        ensure_data_dirs()
+        now_ms = int(time.time() * 1000)
+        items = _read_notes_index()
+        nid = _sanitize_note_id(note_id) or uuid.uuid4().hex[:12]
+
+        clean_title = str(title or "").strip()[:MAX_NOTE_TITLE_LEN]
+        clean_html = str(content_html or "")[:MAX_NOTE_HTML_LEN]
+        total_count = _clamp_non_neg_int(todos_total)
+        done_count = min(total_count, _clamp_non_neg_int(todos_done))
+
+        existing_idx = next(
+            (i for i, item in enumerate(items) if isinstance(item, dict) and item.get("id") == nid),
+            None,
+        )
+        existing_meta = items[existing_idx] if existing_idx is not None else {}
+        created_at = _clamp_non_neg_int(existing_meta.get("created_at")) or now_ms
+
+        note_file = NOTES_DIR / f"{nid}.json"
+        old_body = _read_json(note_file, {}) if note_file.exists() else {}
+        old_html = str(old_body.get("content_html", "") or "") if isinstance(old_body, dict) else ""
+
+        meta = {
+            "id": nid,
+            "title": clean_title,
+            "todos_total": total_count,
+            "todos_done": done_count,
+            "created_at": created_at,
+            "updated_at": now_ms,
+        }
+        full_note = {
+            **meta,
+            "content_html": clean_html,
+        }
+        _write_json(note_file, full_note)
+
+        if existing_idx is not None:
+            items[existing_idx] = meta
+        else:
+            items.append(meta)
+        items.sort(key=lambda n: _clamp_non_neg_int(n.get("updated_at")), reverse=True)
+        _write_notes_index(items)
+
+        removed_snaps = _extract_snapshot_filenames(old_html) - _extract_snapshot_filenames(clean_html)
+        _prune_unused_snapshots(removed_snaps, ignore_note_id=nid)
+        return full_note
+
+
+def delete_note(note_id: str) -> bool:
+    """Delete a user note from local user storage (`data/notes/`)."""
+    with _lock:
+        nid = _sanitize_note_id(note_id)
+        if not nid:
+            return False
+        items = _read_notes_index()
+        filtered = [item for item in items if not isinstance(item, dict) or item.get("id") != nid]
+        deleted = len(filtered) != len(items)
+        if deleted:
+            _write_notes_index(filtered)
+        note_path = NOTES_DIR / f"{nid}.json"
+        old_snaps: set[str] = set()
+        if note_path.exists():
+            old_body = _read_json(note_path, {})
+            if isinstance(old_body, dict):
+                old_snaps = _extract_snapshot_filenames(str(old_body.get("content_html", "") or ""))
+            note_path.unlink()
+            deleted = True
+        _prune_unused_snapshots(old_snaps, ignore_note_id=nid)
+        return deleted
+
+
+def _sanitize_chart_cards(raw_cards: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_cards, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_cards[:120]:
+        if not isinstance(raw, dict):
+            continue
+        cid = _sanitize_note_id(raw.get("id")) or uuid.uuid4().hex[:12]
+        pane_id = str(raw.get("paneId") or "price")[:32] or "price"
+        try:
+            t_val = float(raw.get("time"))
+            p_val = float(raw.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(t_val) and math.isfinite(p_val)):
+            continue
+        w_val = max(210, min(680, _clamp_non_neg_int(raw.get("w") or 290)))
+        h_val = max(145, min(560, _clamp_non_neg_int(raw.get("h") or 220)))
+        note_id = _sanitize_note_id(raw.get("noteId"))
+        title = str(raw.get("title") or "")[:MAX_NOTE_TITLE_LEN]
+        content_html = str(raw.get("contentHtml") or "")[:MAX_NOTE_HTML_LEN]
+        out.append({
+            "id": cid,
+            "paneId": pane_id,
+            "time": t_val,
+            "price": p_val,
+            "w": w_val,
+            "h": h_val,
+            "noteId": note_id,
+            "title": title,
+            "contentHtml": content_html,
+            "toolbarCollapsed": bool(raw.get("toolbarCollapsed", False)),
+        })
+    return out
+
+
+def get_chart_note_cards(symbol: str) -> dict[str, Any]:
+    with _lock:
+        path = NOTES_CHART_CARDS_DIR / f"{_safe_symbol_filename(symbol)}.json"
+        data = _read_json(path, {"symbol": symbol, "cards": []})
+        return {
+            "symbol": data.get("symbol", symbol),
+            "cards": _sanitize_chart_cards(data.get("cards", [])),
+            "updated_at": data.get("updated_at"),
+        }
+
+
+def save_chart_note_cards(symbol: str, cards: list[dict[str, Any]]) -> dict[str, Any]:
+    with _lock:
+        ensure_data_dirs()
+        path = NOTES_CHART_CARDS_DIR / f"{_safe_symbol_filename(symbol)}.json"
+        old_data = _read_json(path, {"cards": []}) if path.exists() else {}
+        old_snaps: set[str] = set()
+        if isinstance(old_data, dict):
+            for c in old_data.get("cards", []):
+                if isinstance(c, dict):
+                    old_snaps |= _extract_snapshot_filenames(str(c.get("contentHtml") or ""))
+
+        sanitized = _sanitize_chart_cards(cards)
+        new_snaps: set[str] = set()
+        for c in sanitized:
+            new_snaps |= _extract_snapshot_filenames(c["contentHtml"])
+
+        payload = {
+            "symbol": symbol,
+            "cards": sanitized,
+            "updated_at": int(time.time()),
+        }
+        if not sanitized:
+            if path.exists():
+                try:
+                    path.unlink()
+                except OSError:
+                    _write_json(path, payload)
+        else:
+            _write_json(path, payload)
+        _prune_unused_snapshots(old_snaps - new_snaps)
+        return payload
 
 
 DEFAULT_NEWS_BUILTINS: tuple[dict[str, Any], ...] = (
